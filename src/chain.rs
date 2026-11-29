@@ -7,7 +7,7 @@ use std::fmt;
 use thiserror::Error;
 
 pub const LOCK_BYTES: usize = 41;
-pub const MAINNET_CHAIN_ID: &str = "8395f150390e8b3ac210696c2e095b09a219da031ed563f1a22664dbc31bfe571115fb8ef69d5bbc8250e6cb339489d1";
+pub const MAINNET_CHAIN_ID: &str = "b7bdd3aa3bf1bb86455abd4c400c8f075be3872e0d060b676739d81cf180a753afa55dfea559d495de7c60b9573a5577";
 pub const DEVELOPMENT_CHAIN_ID: &str = "dededededededededededededededededededededededededededededededededededededededededededededededede";
 pub const MAX_TAG_BYTES: usize = 20;
 pub(crate) const ADDRESS_VERSION: u8 = 1;
