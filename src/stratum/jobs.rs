@@ -8,6 +8,7 @@ use std::{
 /// Jobs a session keeps open for shares that arrive late.
 pub const SESSION_JOBS: usize = 8;
 const MAX_SEEN_SHARES: usize = 4_096;
+const RECENT_REMOVALS: usize = 2 * SESSION_JOBS;
 
 #[derive(Clone)]
 pub struct Job {
@@ -24,6 +25,7 @@ pub struct Job {
 pub struct JobBook {
     jobs: BTreeMap<Hash384, Job>,
     order: VecDeque<Hash384>,
+    removed: VecDeque<(Hash384, &'static str)>,
     seen: HashSet<(Hash384, [u8; 32])>,
     next_issue: u64,
 }
@@ -39,7 +41,7 @@ impl JobBook {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.remove(oldest);
+            self.remove(oldest, "job_limit");
         }
         self.order.push_back(job.id);
         self.jobs.insert(job.id, job);
@@ -58,7 +60,7 @@ impl JobBook {
     ) -> Result<Job, RejectReason> {
         let job = self.jobs.get(&id).ok_or(RejectReason::StaleJob)?;
         if job.work.template.registration_window_end < registration_height {
-            self.remove(id);
+            self.remove(id, "registration_expired");
             return Err(RejectReason::StaleJob);
         }
         if self.seen.contains(&(id, nonce)) {
@@ -85,7 +87,7 @@ impl JobBook {
             .map(|job| job.id)
             .collect();
         for id in retired {
-            self.remove(id);
+            self.remove(id, "template_retired");
         }
     }
 
@@ -97,12 +99,27 @@ impl JobBook {
             .map(|job| job.id)
             .collect();
         for id in expired {
-            self.remove(id);
+            self.remove(id, "registration_expired");
         }
     }
 
-    fn remove(&mut self, id: Hash384) {
+    pub fn stale_reason(&self, id: Hash384) -> &'static str {
+        if self.contains(id) {
+            return "expired_during_verification";
+        }
+        self.removed
+            .iter()
+            .rev()
+            .find_map(|(job, reason)| (*job == id).then_some(*reason))
+            .unwrap_or("unknown_job")
+    }
+
+    fn remove(&mut self, id: Hash384, reason: &'static str) {
         if self.jobs.remove(&id).is_some() {
+            if self.removed.len() == RECENT_REMOVALS {
+                self.removed.pop_front();
+            }
+            self.removed.push_back((id, reason));
             self.order.retain(|known| *known != id);
             self.seen.retain(|(job, _)| *job != id);
         }

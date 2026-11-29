@@ -90,8 +90,8 @@ function health(accepted, rejected, stale) {
   if (!(total > 0)) return "-";
   const part = stale / total;
   const [text, tone] = part <= 0.01 ? ["healthy", "good"] : part <= 0.02 ? ["OK", "warn"] : ["unhealthy", "bad"];
-  const node = el("span", `badge ${tone}`, text);
-  node.title = `${(part * 100).toFixed(2)} % stale`;
+  const node = el("span", `badge ${tone}`, `${(part * 100).toFixed(2)} % stale`);
+  node.title = `${text} · ${count(stale)} / ${count(total)} total shares`;
   return node;
 }
 

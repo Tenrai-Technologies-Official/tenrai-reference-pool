@@ -45,6 +45,7 @@ fn unknown_and_expired_jobs_are_stale() {
         book.claim(Hash384([9; 48]), [5; 32], 10).err(),
         Some(RejectReason::StaleJob)
     );
+    assert_eq!(book.stale_reason(Hash384([9; 48])), "unknown_job");
     let end = work.template.registration_window_end;
     assert!(book.claim(Hash384([1; 48]), [5; 32], end).is_ok());
     assert_eq!(
@@ -52,6 +53,7 @@ fn unknown_and_expired_jobs_are_stale() {
         Some(RejectReason::StaleJob)
     );
     assert!(!book.contains(Hash384([1; 48])));
+    assert_eq!(book.stale_reason(Hash384([1; 48])), "registration_expired");
 }
 
 #[test]
@@ -64,6 +66,7 @@ fn only_the_newest_jobs_stay_open() {
     assert!(!book.contains(Hash384([1; 48])));
     assert!(!book.contains(Hash384([2; 48])));
     assert!(book.contains(Hash384([3; 48])));
+    assert_eq!(book.stale_reason(Hash384([1; 48])), "job_limit");
     assert!(book.contains(Hash384([SESSION_JOBS as u8 + 2; 48])));
 }
 
@@ -76,6 +79,7 @@ fn retiring_a_template_ends_its_jobs() {
     book.retire_template(work.template.id);
     assert!(!book.contains(Hash384([1; 48])));
     assert!(!book.contains(Hash384([2; 48])));
+    assert_eq!(book.stale_reason(Hash384([1; 48])), "template_retired");
 }
 
 #[test]

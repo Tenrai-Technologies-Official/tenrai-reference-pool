@@ -147,6 +147,18 @@ pub async fn serve(State(api): State<Api>) -> Response {
     }
     family(
         &mut out,
+        "tenrai_pool_stale_share_reasons_total",
+        "counter",
+        "Stale shares by job state at rejection",
+    );
+    for (reason, count) in hub.stats.stale_reasons() {
+        let _ = writeln!(
+            out,
+            "tenrai_pool_stale_share_reasons_total{{reason=\"{reason}\"}} {count}"
+        );
+    }
+    family(
+        &mut out,
         "tenrai_pool_round_work",
         "gauge",
         "Share work since the last block",

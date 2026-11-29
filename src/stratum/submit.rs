@@ -150,9 +150,13 @@ where
                     }
                 }
                 let stale = reason == RejectReason::StaleJob;
+                let detail = stale.then(|| {
+                    Hash384::from_hex(job_id)
+                        .map_or("invalid_job_id", |id| self.jobs.stale_reason(id))
+                });
                 self.hub
                     .stats
-                    .rejected(Some(&key), self.mode, reason.name(), stale);
+                    .rejected(Some(&key), self.mode, reason.name(), detail);
                 self.hub.stats.protocol_share(self.protocol, Some(stale));
                 tracing::debug!(
                     "share from {}.{} rejected: {}",

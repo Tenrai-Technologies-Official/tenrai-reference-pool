@@ -145,6 +145,7 @@ struct Inner {
     workers: BTreeMap<WorkerKey, Worker>,
     modes: [ModeTotals; 2],
     rejects: BTreeMap<&'static str, u64>,
+    stale_reasons: BTreeMap<&'static str, u64>,
     network: Network,
     protocols: [ProtocolTotals; 2],
     refused: u64,
@@ -183,6 +184,7 @@ impl Stats {
                 workers: BTreeMap::new(),
                 modes: [totals(0), totals(1)],
                 rejects: BTreeMap::new(),
+                stale_reasons: BTreeMap::new(),
                 network: Network::default(),
                 protocols: [ProtocolTotals::default(); 2],
                 refused: 0,
@@ -307,8 +309,19 @@ impl Stats {
         });
     }
 
-    pub fn rejected(&self, key: Option<&WorkerKey>, mode: Mode, reason: &'static str, stale: bool) {
+    pub fn rejected(
+        &self,
+        key: Option<&WorkerKey>,
+        mode: Mode,
+        reason: &'static str,
+        stale_reason: Option<&'static str>,
+    ) {
+        let stale = stale_reason.is_some();
         self.with(|inner| {
+            if let Some(detail) = stale_reason {
+                let count = inner.stale_reasons.entry(detail).or_default();
+                *count = count.saturating_add(1);
+            }
             let totals = &mut inner.modes[index(mode)];
             if stale {
                 totals.stale = totals.stale.saturating_add(1);
@@ -523,6 +536,10 @@ impl Stats {
 
     pub fn rejects(&self) -> BTreeMap<&'static str, u64> {
         self.with(|inner| inner.rejects.clone())
+    }
+
+    pub fn stale_reasons(&self) -> BTreeMap<&'static str, u64> {
+        self.with(|inner| inner.stale_reasons.clone())
     }
 
     /// Whether the address has a worker online or seen within the last hour.

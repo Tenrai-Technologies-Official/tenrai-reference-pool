@@ -54,6 +54,10 @@ Bind the website and WebSocket listeners to loopback behind a TLS reverse proxy.
 
 The website shows pool statistics, blocks, miner balances and payouts. The native API is under `/api/v1/` and the Miningcore-compatible pool list is at `/api/pools`.
 
+Worker health shows the stale percentage of recorded share totals.
+The private `tenrai_pool_stale_share_reasons_total` metric breaks down new
+stale shares by job state.
+
 ## Checks
 
 ```sh
