@@ -13,7 +13,7 @@ const PAYOUT_TONE = { paid: "good", failed: "bad" };
 
 let timer = 0;
 let generation = 0;
-let historyAt = 0;
+let historyAt = null;
 let historyPoints = [];
 let shownMiner = "";
 let explorer = null;
@@ -56,7 +56,7 @@ function show() {
   }
   byId("blocks-more").hidden = true;
   byId("payments-more").hidden = true;
-  historyAt = 0;
+  historyAt = null;
   resume = null;
   clearTimeout(timer);
   window.scrollTo(0, 0);
@@ -229,7 +229,7 @@ async function showHome(pool) {
   const open = pplns.blocks.open + solo.blocks.open;
   setCard(home.blocks, count(pool.blocks_24h), `${count(open)} waiting for their reward`);
   const last = Math.max(pplns.last_block || 0, solo.last_block || 0);
-  setCard(home.last, last ? ago(Math.round((Date.now() - last) / 1000)) : "none yet", last ? clock(last / 1000) : "");
+  setCard(home.last, last ? ago(ageSeconds(last)) : "none yet", last ? clock(last / 1000) : "");
   const measured = node.difficulty > pool.min_difficulty;
   const hour = (mode) => (measured ? hourEffort(mode) : mode.hashrate > 0 ? 100 : 0);
   const pplnsHour = hour(pplns);
@@ -265,16 +265,17 @@ async function showHome(pool) {
     ]),
   );
   byId("recent-payments-empty").hidden = sent.length > 0;
-  if (Date.now() - historyAt > HISTORY_EVERY) {
+  if (historyAt === null || performance.now() - historyAt > HISTORY_EVERY) {
     historyPoints = (await load("/api/v1/history")).points;
-    historyAt = Date.now();
+    historyAt = performance.now();
   }
   chart(byId("pool-chart"), withNow(historyPoints, pplns.hashrate + solo.hashrate));
 }
 
 // Extend the history line to the current sample.
 function withNow(points, hashrate) {
-  return Number.isFinite(hashrate) ? [...points, [Date.now(), hashrate]] : points;
+  const time = Math.max(poolNow(), points.at(-1)?.[0] ?? 0);
+  return Number.isFinite(hashrate) ? [...points, [time, hashrate]] : points;
 }
 
 function words(text) {
@@ -365,7 +366,7 @@ function showApi(pool) {
 }
 
 function showNodeHealth(node) {
-  const jobAge = node.work_at ? Math.max(0, Math.round((Date.now() - node.work_at) / 1000)) : null;
+  const jobAge = ageSeconds(node.work_at);
   const status = !node.synced
     ? badge("Syncing", "wait")
     : jobAge === null || jobAge > STALE_JOB_SECONDS
@@ -407,6 +408,7 @@ async function showMiner(address, run) {
     return;
   }
   if (!response.ok) throw new Error(String(response.status));
+  recordPoolClock(response);
   const miner = await response.json();
   if (run !== generation) return;
   note.textContent = "";
@@ -424,7 +426,7 @@ async function showMiner(address, run) {
   setCard(view.day, trai(miner.earned_24h), `${count(miner.workers_online)} of ${count(miner.workers.length)} workers online`);
   setText(byId("miner-words"), miner.verification_words ? miner.verification_words.split(" ").join(" · ") : "-");
   chart(byId("miner-chart"), withNow(miner.chart, miner.hashrate));
-  const lastShare = (worker) => (worker.last_share ? ago(Math.round((Date.now() - worker.last_share) / 1000)) : "-");
+  const lastShare = (worker) => ago(ageSeconds(worker.last_share));
   keyedChildren(
     byId("worker-rows"),
     miner.workers,

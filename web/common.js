@@ -19,6 +19,20 @@ const ICONS = {
 const STAGES = ["found", "registered", "executed", "finalized"];
 
 const byId = (id) => document.getElementById(id);
+let poolClock = null;
+
+function recordPoolClock(response) {
+  const time = Date.parse(response.headers.get("Date"));
+  if (Number.isFinite(time)) poolClock = { time, received: performance.now() };
+}
+
+function poolNow() {
+  return poolClock === null ? Date.now() : poolClock.time + (performance.now() - poolClock.received);
+}
+
+function ageSeconds(timestamp) {
+  return timestamp > 0 && Number.isFinite(timestamp) ? Math.max(0, Math.round((poolNow() - timestamp) / 1000)) : null;
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -83,7 +97,7 @@ function health(accepted, rejected, stale) {
 
 function parts(value) {
   let index = 0;
-  while (Math.abs(value) >= 1000 && index < UNITS.length - 1) {
+  while (value >= 1000 && index < UNITS.length - 1) {
     value /= 1000;
     index += 1;
   }
@@ -91,19 +105,19 @@ function parts(value) {
 }
 
 function rate(value) {
-  if (!Number.isFinite(value)) return "-";
+  if (!Number.isFinite(value) || value < 0) return "-";
   const [number, unit] = parts(value);
   return `${number} ${unit}H/s`;
 }
 
 function difficulty(value) {
-  if (!Number.isFinite(value)) return "-";
+  if (!Number.isFinite(value) || value < 0) return "-";
   const [number, unit] = parts(value);
   return unit ? `${number} ${unit}` : number;
 }
 
 function count(value) {
-  return Number(value || 0).toLocaleString("en-US");
+  return (Number(value || 0) + 0).toLocaleString("en-US");
 }
 
 function plural(value, noun) {
@@ -112,6 +126,7 @@ function plural(value, noun) {
 
 function ago(seconds) {
   if (!Number.isFinite(seconds)) return "-";
+  seconds = Math.max(0, seconds);
   if (seconds < 60) return `${seconds}s ago`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
@@ -182,6 +197,7 @@ function row(cells) {
 async function load(path) {
   const response = await fetch(path, { cache: "no-store" });
   if (!response.ok) throw new Error(String(response.status));
+  recordPoolClock(response);
   return response.json();
 }
 
