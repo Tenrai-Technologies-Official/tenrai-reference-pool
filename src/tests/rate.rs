@@ -119,6 +119,31 @@ fn the_rate_divides_by_the_covered_time() {
 }
 
 #[test]
+fn verified_block_work_corrects_a_capped_share_stream() {
+    let start = Instant::now();
+    let mut window = RateWindow::new(Duration::from_secs(10), 3, start);
+    window.add(start, 75_000.0);
+    for _ in 0..40 {
+        window.add_block(start, 2_500.0);
+    }
+    assert_eq!(window.rate(start + Duration::from_secs(10)), 7_500.0);
+    for _ in 0..40 {
+        window.add_block(start + Duration::from_secs(10), 3_000.0);
+    }
+    assert_eq!(window.rate(start + Duration::from_secs(20)), 11_000.0);
+    assert_eq!(window.rate(start + Duration::from_secs(40)), 0.0);
+}
+
+#[test]
+fn a_few_lucky_blocks_do_not_replace_the_share_rate() {
+    let start = Instant::now();
+    let mut window = RateWindow::new(Duration::from_secs(10), 3, start);
+    window.add(start, 25_000.0);
+    window.add_block(start, 120_000.0);
+    assert_eq!(window.rate(start + Duration::from_secs(10)), 2_500.0);
+}
+
+#[test]
 fn old_buckets_leave_the_window() {
     let start = Instant::now();
     let mut window = RateWindow::new(Duration::from_secs(10), 3, start);

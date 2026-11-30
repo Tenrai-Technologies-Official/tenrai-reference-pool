@@ -13,13 +13,22 @@ const NANOS_PER_MINUTE: u128 = 60_000_000_000;
 const UNPROVEN_PART: u64 = 4;
 /// Longer checks waited on something other than TenQ and count as this long.
 const SLOWEST_CHECK_MICROS: u64 = 250_000;
+const MIN_RATE_BLOCKS: u64 = 32;
+
+#[derive(Default)]
+struct RateBucket {
+    slot: u64,
+    share_work: f64,
+    block_work: f64,
+    blocks: u64,
+}
 
 /// Work per second over a sliding window of fixed-width buckets.
 pub struct RateWindow {
     width: Duration,
     buckets: u64,
     start: Instant,
-    recent: VecDeque<(u64, f64)>,
+    recent: VecDeque<RateBucket>,
 }
 
 impl RateWindow {
@@ -33,27 +42,55 @@ impl RateWindow {
     }
 
     pub fn add(&mut self, now: Instant, work: f64) {
+        self.bucket(now).share_work += work;
+    }
+
+    pub fn add_block(&mut self, now: Instant, expected_hashes: f64) {
+        let bucket = self.bucket(now);
+        bucket.block_work += expected_hashes;
+        bucket.blocks = bucket.blocks.saturating_add(1);
+    }
+
+    fn bucket(&mut self, now: Instant) -> &mut RateBucket {
         let slot = self.slot(now);
-        match self.recent.back_mut() {
-            Some((last, total)) if *last == slot => *total += work,
-            _ => self.recent.push_back((slot, work)),
+        if self.recent.back().is_none_or(|last| last.slot != slot) {
+            self.recent.push_back(RateBucket {
+                slot,
+                ..RateBucket::default()
+            });
         }
         let oldest = self.oldest(slot);
-        while self.recent.front().is_some_and(|(slot, _)| *slot < oldest) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|bucket| bucket.slot < oldest)
+        {
             self.recent.pop_front();
         }
+        self.recent.back_mut().expect("current rate bucket")
     }
 
     /// Divides by the time covered so far, so a new worker is not averaged against idle history.
     pub fn rate(&self, now: Instant) -> f64 {
         let slot = self.slot(now);
         let oldest = self.oldest(slot);
-        let work: f64 = self
+        let (share_work, block_work, blocks) = self
             .recent
             .iter()
-            .filter(|(slot, _)| *slot >= oldest)
-            .map(|(_, work)| work)
-            .sum();
+            .filter(|bucket| bucket.slot >= oldest)
+            .fold((0.0, 0.0, 0_u64), |(shares, work, blocks), bucket| {
+                (
+                    shares + bucket.share_work,
+                    work + bucket.block_work,
+                    blocks.saturating_add(bucket.blocks),
+                )
+            });
+        // Frequent block finds still measure work when the share stream is capped.
+        let work = if blocks >= MIN_RATE_BLOCKS && block_work >= 2.0 * share_work {
+            block_work
+        } else {
+            share_work
+        };
         let skipped = self
             .width
             .saturating_mul(u32::try_from(oldest).unwrap_or(u32::MAX));

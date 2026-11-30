@@ -351,12 +351,17 @@ impl Stats {
         measured: bool,
     ) -> u128 {
         let now = Instant::now();
+        let expected_hashes = network_difficulty as f64;
         self.with(|inner| {
             if let Some(worker) = inner.workers.get_mut(key) {
                 worker.blocks = worker.blocks.saturating_add(1);
+                worker.short.add_block(now, expected_hashes);
+                worker.long.add_block(now, expected_hashes);
             }
             inner.day.found(key.mode, found_at);
             let totals = &mut inner.modes[index(key.mode)];
+            totals.short.add_block(now, expected_hashes);
+            totals.long.add_block(now, expected_hashes);
             totals.blocks.found = totals.blocks.found.saturating_add(1);
             totals.blocks.open = totals.blocks.open.saturating_add(1);
             let round = std::mem::take(&mut totals.round_work);
