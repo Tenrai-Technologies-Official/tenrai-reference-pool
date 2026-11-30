@@ -121,6 +121,10 @@ CREATE TABLE IF NOT EXISTS payout_attempts (
       AND length(chain_id)=96 AND chain_id NOT GLOB '*[^0-9a-f]*'))
 );
 
+CREATE TABLE IF NOT EXISTS payout_preflight_deferrals (
+  payout_id INTEGER PRIMARY KEY REFERENCES payout_attempts (payout_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS payout_items (
   payout_id INTEGER NOT NULL,
   miner_id INTEGER NOT NULL,

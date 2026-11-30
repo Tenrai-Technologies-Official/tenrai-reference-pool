@@ -14,6 +14,7 @@ impl Op {
                 | Self::EnsureMiner { .. }
                 | Self::PayoutCreate { .. }
                 | Self::PayoutAttempt { .. }
+                | Self::PayoutPreflightDeferred { .. }
                 | Self::PayoutSent { .. }
                 | Self::PayoutNeverSigned { .. }
                 | Self::PayoutClosed { .. }
@@ -29,6 +30,7 @@ impl Op {
                 | Self::Credit { .. }
                 | Self::PayoutCreate { .. }
                 | Self::PayoutAttempt { .. }
+                | Self::PayoutPreflightDeferred { .. }
                 | Self::PayoutSent { .. }
                 | Self::PayoutNeverSigned { .. }
                 | Self::PayoutClosed { .. }
@@ -55,6 +57,7 @@ impl Op {
             Self::CutHeight(_) => "cut height",
             Self::PayoutCreate { .. }
             | Self::PayoutAttempt { .. }
+            | Self::PayoutPreflightDeferred { .. }
             | Self::PayoutSent { .. }
             | Self::PayoutNeverSigned { .. }
             | Self::PayoutClosed { .. } => "payout",

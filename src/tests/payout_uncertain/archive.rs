@@ -7,7 +7,20 @@ struct Daemon {
     account: u32,
     chain: String,
     lose_ack: bool,
+    supports_deferral: bool,
+    preflight: Option<Preflight>,
+    compounds_open: u64,
     calls: Vec<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Preflight {
+    Valid(&'static str),
+    WrongArchive,
+    WrongRpcId,
+    SignedFields,
+    UnsuccessfulHttp,
+    UnknownReason,
 }
 
 async fn serving_archive(
@@ -25,6 +38,9 @@ async fn serving_archive(
         account: 0,
         chain: test_support::CHAIN.to_hex(),
         lose_ack: true,
+        supports_deferral: false,
+        preflight: None,
+        compounds_open: 0,
         calls: Vec::new(),
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36,12 +52,17 @@ async fn serving_archive(
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_rpc(&mut socket).await;
+            let mut http_status = "200 OK";
+            let mut response_id = request["id"].clone();
             let response = {
                 let mut daemon = server_state.lock().unwrap();
                 let result = match request["method"].as_str().unwrap() {
                     "status" => Some(Ok(json!({"network":"development","chain_id":daemon.chain,
-                        "live":true,"outputs":2,"pending_sends":0,"durable_request_ids":true,
-                        "request_archive_id":daemon.archive,"account":daemon.account}))),
+                        "live":true,"outputs":9,"pending_sends":0,"pending_compounds":daemon.compounds_open,
+                        "durable_request_ids":true,
+                        "request_archive_id":daemon.archive,"account":daemon.account,
+                        "send_many_preflight_deferral":daemon.supports_deferral}))),
+                    "compound" => Some(Ok(json!({"transactions":[{}]}))),
                     "send_many" => {
                         let parameters = &request["params"];
                         assert_eq!(parameters["dry_run"], false);
@@ -63,6 +84,26 @@ async fn serving_archive(
                             || parameters["expected_chain_id"] != daemon.chain
                         {
                             Some(Err("request scope mismatch"))
+                        } else if let Some(mode) = daemon.preflight.take() {
+                            assert_eq!(parameters["allow_preflight_deferral"], true);
+                            assert_eq!(parameters["recovery_only"], false);
+                            let mut result = json!({
+                                "outcome":"deferred","reason":"node_sync","request_id":request_id,
+                                "request_archive_id":daemon.archive,"account":daemon.account,"chain_id":daemon.chain,
+                            });
+                            match mode {
+                                Preflight::Valid(reason) => result["reason"] = json!(reason),
+                                Preflight::WrongArchive => {
+                                    result["request_archive_id"] = json!("70".repeat(32))
+                                }
+                                Preflight::WrongRpcId => response_id = json!(0),
+                                Preflight::SignedFields => result["wire_hex"] = json!("00"),
+                                Preflight::UnsuccessfulHttp => {
+                                    http_status = "503 Service Unavailable"
+                                }
+                                Preflight::UnknownReason => result["reason"] = json!("unknown"),
+                            }
+                            Some(Ok(result))
                         } else {
                             let mut authority = Connection::open(&journal).unwrap();
                             authority
@@ -96,9 +137,18 @@ async fn serving_archive(
                                     daemon.lose_ack = false;
                                     None // Close a real TCP connection after committing the monetary effect.
                                 } else {
-                                    Some(Ok(
-                                        json!({"transaction":tx,"fee":"0.00000010","valid_until":123,"duplicate":duplicate}),
-                                    ))
+                                    let mut receipt = json!({
+                                        "transaction":tx,"fee":"0.00000010",
+                                        "valid_until":123,"duplicate":duplicate,
+                                    });
+                                    if duplicate {
+                                        receipt["outcome"] = if daemon.supports_deferral {
+                                            json!("pending")
+                                        } else {
+                                            json!("finalized")
+                                        };
+                                    }
+                                    Some(Ok(receipt))
                                 }
                             }
                         }
@@ -107,12 +157,12 @@ async fn serving_archive(
                 };
                 daemon.calls.push(request.clone());
                 result.map(|result| match result {
-                    Ok(result) => json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                    Err(message) => json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32002,"message":message}}),
+                    Ok(result) => json!({"jsonrpc":"2.0","id":response_id,"result":result}),
+                    Err(message) => json!({"jsonrpc":"2.0","id":response_id,"error":{"code":-32002,"message":message}}),
                 })
             };
             if let Some(document) = response {
-                let bytes = reply("200 OK", &serde_json::to_vec(&document).unwrap());
+                let bytes = reply(http_status, &serde_json::to_vec(&document).unwrap());
                 socket.write_all(&bytes).await.unwrap();
                 socket.shutdown().await.unwrap();
             }
@@ -137,6 +187,128 @@ fn effects(journal: &Path) -> i64 {
         .unwrap()
         .query_row("SELECT COUNT(*) FROM effects", [], |row| row.get(0))
         .unwrap()
+}
+
+#[tokio::test]
+async fn scoped_deferral_retries_once_after_reopen_and_adopts_an_active_receipt() {
+    assert_safe_deferral_retry("node_sync").await;
+}
+
+#[tokio::test]
+async fn compaction_deferral_keeps_the_reservation_and_retries_the_original() {
+    assert_safe_deferral_retry("compound_needed").await;
+}
+
+async fn assert_safe_deferral_retry(reason: &'static str) {
+    let path = test_support::temp_path("pool-deferred").with_extension("sqlite");
+    let journal = test_support::temp_path("daemon-deferred").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.supports_deferral = true;
+        state.preflight = Some(Preflight::Valid(reason));
+        state.compounds_open = 1;
+    }
+    let (mut payouts, writer) = service(&path, base.clone(), true).await;
+    payouts.settings.compound_above = 64;
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+    let recipients = [(test_support::address(2), RESERVED)];
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &[1]).await,
+        Sending::Unknown
+    );
+    assert_eq!(effects(&journal), 0);
+    assert_reserved(&payouts, id, &request_id).await;
+    payouts.compound().await;
+    assert!(
+        !daemon
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| call["method"] == "compound")
+    );
+    daemon.lock().unwrap().compounds_open = 0;
+    payouts.compound().await;
+    payouts.compound().await;
+    let compounds = daemon
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "compound")
+        .count();
+    assert_eq!(compounds, usize::from(reason == "compound_needed"));
+    drop(payouts);
+    writer.join().unwrap();
+
+    let (payouts, writer) = service(&path, base, false).await;
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &[1]).await,
+        Sending::Unknown
+    );
+    assert_eq!(effects(&journal), 1);
+    assert_reserved(&payouts, id, &request_id).await;
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &[1]).await,
+        Sending::Sent
+    );
+    assert_eq!(effects(&journal), 1);
+    let calls = sends(&daemon);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0]["recovery_only"], false);
+    assert_eq!(calls[0]["allow_preflight_deferral"], true);
+    assert_eq!(calls[2]["recovery_only"], true);
+    assert!(calls[2].get("allow_preflight_deferral").is_none());
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows[0].status, PayoutStatus::Sent);
+    assert_eq!(rows[0].transaction_id.as_ref().unwrap(), &"ab".repeat(48));
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn invalid_preflight_responses_keep_the_attempt_recovery_only() {
+    for mode in [
+        Preflight::WrongArchive,
+        Preflight::WrongRpcId,
+        Preflight::SignedFields,
+        Preflight::UnsuccessfulHttp,
+        Preflight::UnknownReason,
+    ] {
+        let path = test_support::temp_path("pool-invalid-deferral").with_extension("sqlite");
+        let journal = test_support::temp_path("daemon-invalid-deferral").with_extension("sqlite");
+        let (base, daemon, server) = serving_archive(&path, &journal).await;
+        {
+            let mut state = daemon.lock().unwrap();
+            state.supports_deferral = true;
+            state.preflight = Some(mode);
+        }
+        let (payouts, writer) = service(&path, base, true).await;
+        let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+        let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+        let recipients = [(test_support::address(2), RESERVED)];
+        for _ in 0..2 {
+            assert_eq!(
+                payouts.send(id, &request_id, &recipients, &[1]).await,
+                Sending::Unknown,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(effects(&journal), 0);
+        assert_reserved(&payouts, id, &request_id).await;
+        let calls = sends(&daemon);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["recovery_only"], false);
+        assert_eq!(calls[1]["recovery_only"], true);
+        assert!(calls[1].get("allow_preflight_deferral").is_none());
+        drop(payouts);
+        writer.join().unwrap();
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -260,6 +432,84 @@ async fn archive_swap_and_same_id_rollback_never_replace_a_lost_ack_payout_after
 }
 
 #[tokio::test]
+async fn six_recipient_payout_recovers_the_exact_first_send_after_reopen() {
+    let path = test_support::temp_path("ordered-pool").with_extension("sqlite");
+    let journal = test_support::temp_path("ordered-daemon").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    let (payouts, writer) = service(&path, base.clone(), false).await;
+    let balances = [(2, 300), (3, 700), (4, 600), (5, 600), (6, 800), (7, 400)];
+    for (miner, _) in balances {
+        payouts.writer.send(Op::Miner {
+            id: miner,
+            address: test_support::address(miner as u8),
+            at: 1,
+        });
+    }
+    payouts.writer.flush().await;
+    let connection = db::connect(&path, false).unwrap();
+    for (miner, amount) in balances {
+        connection
+            .execute(
+                "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(?1,?2,0,0,?2)",
+                params![miner, amount],
+            )
+            .unwrap();
+    }
+    drop(connection);
+    let payable = payouts
+        .reader
+        .read(|connection| read::payable(connection, ANY, 6))
+        .await
+        .unwrap();
+    let items = fit(&payable, 3200, ANY);
+    let entries: Vec<_> = items
+        .iter()
+        .map(|(miner, _, amount)| (*miner, *amount))
+        .collect();
+    assert_eq!(
+        entries,
+        [(6, 800), (3, 700), (4, 600), (5, 600), (7, 400), (2, 100)]
+    );
+    let (id, request_id) = payouts
+        .writer
+        .call(|done| Op::PayoutCreate {
+            request_prefix: payouts.request_prefix.clone(),
+            items: entries,
+            at: 1,
+            done,
+        })
+        .await
+        .unwrap();
+    let recipients: Vec<_> = items
+        .iter()
+        .map(|(_, address, amount)| (address.clone(), *amount))
+        .collect();
+    let miners: Vec<_> = items.iter().map(|(miner, _, _)| *miner).collect();
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &miners).await,
+        Sending::Unknown
+    );
+    assert_eq!(effects(&journal), 1);
+    drop(payouts);
+    writer.join().unwrap();
+
+    let (payouts, writer) = service(&path, base, false).await;
+    assert_eq!(payouts.settle().await.unwrap(), 0);
+    let mut calls = sends(&daemon);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["recovery_only"], false);
+    assert_eq!(calls[1]["recovery_only"], true);
+    for call in &mut calls {
+        call.as_object_mut().unwrap().remove("recovery_only");
+    }
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(effects(&journal), 1);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn crash_after_intent_before_post_and_unbound_old_rows_remain_reserved_without_new_payments()
 {
     let path = test_support::temp_path("intent-before-post").with_extension("sqlite");
@@ -268,7 +518,7 @@ async fn crash_after_intent_before_post_and_unbound_old_rows_remain_reserved_wit
     let (payouts, writer) = service(&path, base.clone(), true).await;
     let original = payouts.reader.read(read::open_payouts).await.unwrap();
     let (id, request_id) = (original[0].id, original[0].request_id.clone());
-    let scope = payouts
+    let (scope, _) = payouts
         .wallet
         .payment_scope(payouts.network, payouts.chain_id)
         .await

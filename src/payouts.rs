@@ -47,6 +47,7 @@ pub struct ReviewState {
     order: VecDeque<i64>,
     after: i64,
     through: i64,
+    compound_requested: bool,
 }
 
 const REVIEW_LOG_IDS: usize = 1024;
@@ -241,9 +242,11 @@ impl Payouts {
             }
         }
         // Any prepared payout blocks a new round, including rows on later pages.
-        Ok(usize::from(
-            self.reader.read(read::has_prepared_payouts).await?,
-        ))
+        let prepared = self.reader.read(read::has_prepared_payouts).await?;
+        if !prepared && let Ok(mut review) = self.unresolved.lock() {
+            review.compound_requested = false;
+        }
+        Ok(usize::from(prepared))
     }
 
     /// Pay the largest balances within the available output budget.
@@ -390,8 +393,12 @@ impl Payouts {
             );
             return Sending::Unknown;
         }
-        let scope = match self.wallet.payment_scope(self.network, self.chain_id).await {
-            Ok(scope) => scope,
+        let (scope, supports_deferral) = match self
+            .wallet
+            .payment_scope(self.network, self.chain_id)
+            .await
+        {
+            Ok(binding) => binding,
             Err(error) => {
                 tracing::warn!(
                     "payout {id} remains prepared: cannot bind this attempt to a durable daemon archive: {error}"
@@ -425,6 +432,7 @@ impl Payouts {
                 subtract,
                 &scope,
                 recovery_only,
+                supports_deferral,
                 self.settings.fee_max,
             )
             .await
@@ -465,6 +473,31 @@ impl Payouts {
                     }
                 );
                 Sending::Sent
+            }
+            Err(WalletError::PreflightDeferred { compound_needed }) => {
+                let recorded = self
+                    .writer
+                    .call(|done| Op::PayoutPreflightDeferred {
+                        id,
+                        request_id: request_id.to_owned(),
+                        scope,
+                        done,
+                    })
+                    .await;
+                if let Err(error) = recorded {
+                    tracing::warn!(
+                        "payout {id} stays reserved: cannot record preflight deferral: {error:#}"
+                    );
+                } else {
+                    if compound_needed
+                        && self.settings.compound_above > 0
+                        && let Ok(mut review) = self.unresolved.lock()
+                    {
+                        review.compound_requested = true;
+                    }
+                    tracing::info!("payout {id} deferred before submission");
+                }
+                Sending::Unknown
             }
             Err(WalletError::NeverSigned(receipt)) => {
                 let recorded = self
@@ -591,13 +624,27 @@ impl Payouts {
         };
         let outputs = status.outputs;
         let open = status.pending_compounds.unwrap_or(status.pending_sends);
-        if outputs <= self.settings.compound_above || open >= self.settings.compound_open {
+        let requested = self
+            .unresolved
+            .lock()
+            .is_ok_and(|review| review.compound_requested);
+        if (outputs <= self.settings.compound_above && !requested)
+            || open >= self.settings.compound_open
+        {
             return;
         }
         match self.wallet.compound(&self.settings.fee).await {
-            Ok(sent) => tracing::info!(
-                "compounding {outputs} wallet outputs in {sent} more transactions, {open} were open"
-            ),
+            Ok(sent) => {
+                if requested
+                    && sent > 0
+                    && let Ok(mut review) = self.unresolved.lock()
+                {
+                    review.compound_requested = false;
+                }
+                tracing::info!(
+                    "compounding {outputs} wallet outputs in {sent} more transactions, {open} were open"
+                );
+            }
             Err(WalletError::Rpc { message, .. }) => {
                 tracing::debug!("the wallet daemon did not compound: {message}");
             }

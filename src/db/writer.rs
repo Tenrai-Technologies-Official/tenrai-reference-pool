@@ -124,6 +124,12 @@ pub enum Op {
         scope: crate::wallet::RequestScope,
         done: oneshot::Sender<Result<bool, String>>,
     },
+    PayoutPreflightDeferred {
+        id: i64,
+        request_id: String,
+        scope: crate::wallet::RequestScope,
+        done: oneshot::Sender<Result<(), String>>,
+    },
     PayoutSent {
         id: i64,
         transaction: String,
@@ -567,6 +573,20 @@ fn apply(
             done,
         } => match payout_attempt(transaction, id, &request_id, &scope) {
             Ok(recovery_only) => replies.push(answer(done, recovery_only)),
+            Err(error) => {
+                let message = format!("{error:#}");
+                replies.push(Box::new(move |_| {
+                    let _ = done.send(Err(message));
+                }));
+            }
+        },
+        Op::PayoutPreflightDeferred {
+            id,
+            request_id,
+            scope,
+            done,
+        } => match defer_payout_attempt(transaction, id, &request_id, &scope) {
+            Ok(()) => replies.push(answer(done, ())),
             Err(error) => {
                 let message = format!("{error:#}");
                 replies.push(Box::new(move |_| {

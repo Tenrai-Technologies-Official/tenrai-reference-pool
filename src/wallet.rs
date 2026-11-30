@@ -39,6 +39,8 @@ pub struct Wallet {
 pub enum WalletError {
     #[error(transparent)]
     NeverSigned(#[from] NeverSignedBudget),
+    #[error("the wallet daemon deferred the payout before submission")]
+    PreflightDeferred { compound_needed: bool },
     #[error("the wallet daemon is unreachable: {0}")]
     Unreachable(String),
     #[error("the wallet daemon answered {code}: {message}")]
@@ -81,6 +83,8 @@ pub struct Status {
     /// Absent on daemons without durable request IDs.
     #[serde(default)]
     pub durable_request_ids: bool,
+    #[serde(default)]
+    pub send_many_preflight_deferral: bool,
     #[serde(default)]
     pub request_archive_id: Option<String>,
     #[serde(default)]
@@ -154,7 +158,8 @@ impl Wallet {
             .send()
             .await
             .map_err(|error| WalletError::Unreachable(error.to_string()))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(WalletError::Rpc {
                 code: FAILED,
                 message: "the token in --wallet-token-file is not accepted".into(),
@@ -163,6 +168,14 @@ impl Wallet {
         let body = read_reply(response).await?;
         let mut answer: Value = serde_json::from_slice(&body)
             .map_err(|error| WalletError::Answer(error.to_string()))?;
+        if answer.pointer("/result/outcome").and_then(Value::as_str) == Some("deferred")
+            && !(status.is_success()
+                && answer["jsonrpc"] == "2.0"
+                && answer["id"] == id
+                && answer.get("error").is_none())
+        {
+            return Err(WalletError::Answer("uncorrelated payout deferral".into()));
+        }
         if let Some(error) = answer.get("error").filter(|error| !error.is_null()) {
             return Err(WalletError::Rpc {
                 code: error.get("code").and_then(Value::as_i64).unwrap_or(FAILED),
@@ -199,7 +212,7 @@ impl Wallet {
         &self,
         network: Network,
         chain: Hash384,
-    ) -> Result<RequestScope, WalletError> {
+    ) -> Result<(RequestScope, bool), WalletError> {
         let status = self.status().await?;
         if !status.durable_request_ids
             || status.network != network.name()
@@ -226,11 +239,14 @@ impl Wallet {
         let account = status
             .account
             .ok_or_else(|| WalletError::Answer("the daemon did not identify its account".into()))?;
-        Ok(RequestScope {
-            archive_id,
-            account,
-            chain_id: status.chain_id,
-        })
+        Ok((
+            RequestScope {
+                archive_id,
+                account,
+                chain_id: status.chain_id,
+            },
+            status.send_many_preflight_deferral,
+        ))
     }
 
     /// Verify the chain before using the daemon's receive address.
@@ -291,6 +307,7 @@ impl Wallet {
             subtract_fee,
             dry_run,
             None,
+            false,
             None,
         )
         .await
@@ -306,6 +323,7 @@ impl Wallet {
         subtract_fee: bool,
         scope: &RequestScope,
         recovery_only: bool,
+        supports_deferral: bool,
         maximum_fee: Option<u64>,
     ) -> Result<Receipt, WalletError> {
         self.send_many_request(
@@ -315,6 +333,7 @@ impl Wallet {
             subtract_fee,
             false,
             Some((scope, recovery_only)),
+            supports_deferral && !recovery_only,
             maximum_fee,
         )
         .await
@@ -329,6 +348,7 @@ impl Wallet {
         subtract_fee: bool,
         dry_run: bool,
         binding: Option<(&RequestScope, bool)>,
+        allow_deferral: bool,
         maximum_fee: Option<u64>,
     ) -> Result<Receipt, WalletError> {
         let recipients: Vec<Value> = recipients
@@ -353,12 +373,48 @@ impl Wallet {
             params["expected_chain_id"] = json!(scope.chain_id);
             params["recovery_only"] = json!(recovery_only);
         }
+        if allow_deferral {
+            params["allow_preflight_deferral"] = json!(true);
+        }
         let value = self.call("send_many", params).await?;
-        if value.get("outcome").is_some() {
-            let (scope, _) = binding.ok_or_else(|| {
-                WalletError::Answer("an unbound result cannot authorize budget rejection".into())
-            })?;
-            return Err(budget::validate(&value, request_id, scope, maximum_fee)?.into());
+        if let Some(outcome) = value.get("outcome") {
+            match outcome.as_str() {
+                Some("never_signed") => {
+                    let (scope, _) = binding.ok_or_else(|| {
+                        WalletError::Answer(
+                            "an unbound result cannot authorize budget rejection".into(),
+                        )
+                    })?;
+                    return Err(budget::validate(&value, request_id, scope, maximum_fee)?.into());
+                }
+                Some("deferred") => {
+                    if allow_deferral
+                        && let Some((scope, false)) = binding
+                        && let Some(reason @ ("node_sync" | "compound_needed")) =
+                            value.get("reason").and_then(Value::as_str)
+                        && value
+                            == json!({
+                                "outcome": "deferred",
+                                "reason": reason,
+                                "request_id": request_id,
+                                "request_archive_id": scope.archive_id,
+                                "account": scope.account,
+                                "chain_id": scope.chain_id,
+                            })
+                    {
+                        return Err(WalletError::PreflightDeferred {
+                            compound_needed: reason == "compound_needed",
+                        });
+                    }
+                    return Err(WalletError::Answer("invalid payout deferral".into()));
+                }
+                Some("pending" | "finalized") => {}
+                _ => {
+                    return Err(WalletError::Answer(
+                        "unknown payment receipt outcome".into(),
+                    ));
+                }
+            }
         }
         let document: ReceiptDocument = serde_json::from_value(value)
             .map_err(|error| WalletError::Answer(error.to_string()))?;

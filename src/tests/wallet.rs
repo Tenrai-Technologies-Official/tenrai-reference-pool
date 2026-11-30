@@ -313,6 +313,7 @@ async fn every_real_payout_attempt_carries_the_same_exact_signing_fee_cap() {
                     false,
                     &scope,
                     recovery,
+                    false,
                     Some(20)
                 )
                 .await
@@ -355,6 +356,7 @@ async fn an_over_budget_receipt_stays_unresolved_instead_of_becoming_a_success()
                 false,
                 &scope,
                 false,
+                false,
                 Some(20)
             )
             .await
@@ -391,6 +393,7 @@ async fn a_complete_owned_never_signed_result_is_not_a_transaction_or_an_unknown
             false,
             &scope,
             true,
+            false,
             Some(20),
         )
         .await
@@ -404,6 +407,7 @@ async fn a_complete_owned_never_signed_result_is_not_a_transaction_or_an_unknown
             false,
             &scope,
             true,
+            false,
             Some(20),
         )
         .await

@@ -1,5 +1,5 @@
 use super::{BlockCredit, BlockStatus, PayoutStatus, int};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 
@@ -170,7 +170,6 @@ pub(super) fn create_payout(
     created
 }
 
-/// Durable intent precedes the first POST. Every later attempt is recovery-only.
 type AttemptRow = (bool, Option<String>, Option<u32>, Option<String>);
 
 pub(super) fn payout_attempt(
@@ -210,7 +209,11 @@ pub(super) fn payout_attempt(
         {
             bail!("the payout belongs to another daemon request archive, account or chain");
         }
-        return Ok(true);
+        let deferred = transaction.execute(
+            "DELETE FROM payout_preflight_deferrals WHERE payout_id=?1",
+            [id],
+        )?;
+        return Ok(deferred == 0);
     }
     let changed = transaction.execute(
         "UPDATE payout_attempts SET attempted=1,archive_id=?2,account=?3,chain_id=?4
@@ -221,6 +224,33 @@ pub(super) fn payout_attempt(
         bail!("the payout attempt intent was not recorded exactly once");
     }
     Ok(false)
+}
+
+pub(super) fn defer_payout_attempt(
+    transaction: &Transaction<'_>,
+    id: i64,
+    request_id: &str,
+    scope: &crate::wallet::RequestScope,
+) -> Result<()> {
+    let changed = transaction.execute(
+        "INSERT INTO payout_preflight_deferrals (payout_id)
+         SELECT p.id FROM payouts p JOIN payout_attempts a ON a.payout_id=p.id
+         WHERE p.id=?1 AND p.request_id=?2 AND p.status=?3 AND a.attempted=1
+           AND a.archive_id=?4 AND a.account=?5 AND a.chain_id=?6",
+        params![
+            id,
+            request_id,
+            PayoutStatus::Prepared.code(),
+            scope.archive_id,
+            scope.account,
+            scope.chain_id
+        ],
+    )?;
+    ensure!(
+        changed == 1,
+        "the prepared payout no longer matches the deferred attempt"
+    );
+    Ok(())
 }
 
 pub(super) fn insert_payout(
