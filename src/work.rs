@@ -43,10 +43,15 @@ pub struct Work {
 
 type Reply = oneshot::Sender<Result<Arc<Work>, String>>;
 
-/// Work reply channel and the last empty template used by the session.
 struct Request {
     reply: Reply,
-    spent: Option<Hash384>,
+    excluded: [Option<Hash384>; 2],
+}
+
+impl Request {
+    fn accepts(&self, id: Hash384) -> bool {
+        !self.excluded.contains(&Some(id))
+    }
 }
 
 #[derive(Clone)]
@@ -114,11 +119,18 @@ impl WorkSource {
         &self,
         spent: Option<Hash384>,
     ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
+        self.request_excluding([spent, None])
+    }
+
+    pub(crate) fn request_excluding(
+        &self,
+        excluded: [Option<Hash384>; 2],
+    ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
         if self.control.closed() {
             return None;
         }
         let (reply, answer) = oneshot::channel();
-        self.requests.try_send(Request { reply, spent }).ok()?;
+        self.requests.try_send(Request { reply, excluded }).ok()?;
         Some(answer)
     }
 }
@@ -130,7 +142,7 @@ struct Source {
     hashers: Arc<Hashers>,
     heights: watch::Sender<u64>,
     stats: Arc<Stats>,
-    pending: VecDeque<Reply>,
+    pending: VecDeque<Request>,
     shared: Option<(Arc<Work>, u64)>,
     outage: NodeOutage,
     retry_at: Option<Instant>,
@@ -174,16 +186,19 @@ impl Source {
     }
 
     fn take(&mut self, request: Request) {
+        if request.reply.is_closed() {
+            return;
+        }
         let height = *self.heights.borrow();
         match &self.shared {
             Some((work, at))
                 if *at == height
                     && work.fetched.elapsed() < TEMPLATE_LEASE
-                    && request.spent != Some(work.template.id) =>
+                    && request.accepts(work.template.id) =>
             {
                 let _ = request.reply.send(Ok(Arc::clone(work)));
             }
-            _ => self.pending.push_back(request.reply),
+            _ => self.pending.push_back(request),
         }
     }
 
@@ -191,7 +206,7 @@ impl Source {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        self.pending.retain(|reply| !reply.is_closed());
+        self.pending.retain(|request| !request.reply.is_closed());
         if self.pending.is_empty() {
             return;
         }
@@ -209,13 +224,26 @@ impl Source {
                     network.work_at = Some(crate::db::now_millis());
                 });
                 if work.template.transactions == 0 {
-                    for reply in self.pending.drain(..) {
-                        let _ = reply.send(Ok(Arc::clone(&work)));
+                    for _ in 0..self.pending.len() {
+                        let Some(request) = self.pending.pop_front() else {
+                            break;
+                        };
+                        if request.reply.is_closed() {
+                            continue;
+                        }
+                        if request.accepts(work.template.id) {
+                            let _ = request.reply.send(Ok(Arc::clone(&work)));
+                        } else {
+                            self.pending.push_back(request);
+                        }
                     }
                     self.keep_filler(&work);
                     self.shared = Some((work, height));
-                } else if let Some(reply) = self.pending.pop_front() {
-                    let _ = reply.send(Ok(work));
+                } else if let Some(index) = self.pending.iter().position(|request| {
+                    !request.reply.is_closed() && request.accepts(work.template.id)
+                }) && let Some(request) = self.pending.remove(index)
+                {
+                    let _ = request.reply.send(Ok(work));
                 }
             }
             Err(error) => {

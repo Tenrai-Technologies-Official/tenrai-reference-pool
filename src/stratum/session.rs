@@ -359,9 +359,28 @@ where
                 return;
             }
         }
-        if let Some(answer) = self.hub.work.request(self.spent_empty) {
+        self.queue_work(self.work.as_ref().map(|work| work.template.id));
+    }
+
+    pub(super) fn request_replacement(&mut self, template: Hash384) -> bool {
+        self.pending_work.is_none()
+            && self
+                .work
+                .as_ref()
+                .is_some_and(|work| work.template.id == template)
+            && self.queue_work(Some(template))
+    }
+
+    pub(super) fn cancel_replacement(&mut self) {
+        self.pending_work = None;
+    }
+
+    fn queue_work(&mut self, current: Option<Hash384>) -> bool {
+        if let Some(answer) = self.hub.work.request_excluding([self.spent_empty, current]) {
             self.pending_work = Some((answer, TokioInstant::now() + WORK_WAIT));
+            return true;
         }
+        false
     }
 
     async fn assign(&mut self, work: Result<Arc<Work>, String>) -> Result<()> {
@@ -373,7 +392,10 @@ where
                 return Ok(());
             }
         };
-        if self.spent_empty == Some(work.template.id) {
+        if self.spent_empty == Some(work.template.id)
+            || (work.template.transactions > 0 && work.fetched.elapsed() >= TEMPLATE_LEASE)
+        {
+            self.request_work();
             return Ok(());
         }
         if self
@@ -385,8 +407,8 @@ where
             return Ok(());
         }
         self.issue(&work).await?;
+        self.work_since = work.fetched;
         self.work = Some(work);
-        self.work_since = Instant::now();
         Ok(())
     }
 

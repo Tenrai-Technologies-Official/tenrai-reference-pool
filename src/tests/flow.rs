@@ -62,6 +62,7 @@ struct Chain {
     subscriptions: usize,
     /// Templates that may carry transactions get one, as while a wallet compounds.
     leased: bool,
+    duplicate_next_template: bool,
     submit_busy: bool,
 }
 
@@ -243,8 +244,9 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
     let (height, issue, leased) = {
         let mut chain = node.chain.lock().unwrap();
         chain.templates += 1;
+        let issue = chain.templates - u64::from(std::mem::take(&mut chain.duplicate_next_template));
         let leased = chain.leased && request["max_transactions"].as_u64().unwrap_or(0) > 0;
-        (chain.height, chain.templates, leased)
+        (chain.height, issue, leased)
     };
     let (body, root) = if leased {
         ("0000000001ff", LEASED_ROOT)

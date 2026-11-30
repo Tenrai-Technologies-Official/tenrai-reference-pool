@@ -206,7 +206,7 @@ async fn a_used_leased_body_hands_the_miner_the_empty_template_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_block_on_the_shared_empty_template_brings_the_miner_fresh_work() {
+async fn the_next_empty_template_is_fetched_while_the_block_receipt_is_pending() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);
     let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
@@ -217,18 +217,55 @@ async fn a_block_on_the_shared_empty_template_brings_the_miner_fresh_work() {
         "an empty template ends with its first block, too"
     );
     let fetched = rig.node.templates();
+    rig.node.chain.lock().unwrap().duplicate_next_template = true;
 
-    client.mine_block(0).await;
+    let previous = client.job.as_ref().unwrap();
+    let previous_id = previous["job_id"].clone();
+    let mut header: [u8; HEADER_BYTES] = hex::decode(previous["header"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let target: [u8; 32] = hex::decode(previous["target"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let hasher = hasher();
+    let nonce = (0..)
+        .map(|counter| client.nonce(counter))
+        .find(|nonce| {
+            header[248..280].copy_from_slice(nonce);
+            meets(&hasher.evaluate(&preimage(&header)).unwrap(), &target)
+        })
+        .unwrap();
+    let block = block_id(&header);
+
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let request = json!(["rig", previous_id, hex::encode(nonce)]);
+    let submitting = tokio::spawn(async move {
+        let receipt = client.call("mining.submit", request).await;
+        (client, receipt)
+    });
+    until(
+        "distinct replacement after the node repeats the empty template",
+        async || (rig.node.templates() >= fetched + 2).then_some(()),
+    )
+    .await;
+    assert!(!submitting.is_finished());
+    assert!(!rig.node.candidates().contains(&block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    let (mut client, receipt) = submitting.await.unwrap();
+    assert_eq!(receipt["result"], true, "{receipt}");
+    assert_eq!(client.job.as_ref().unwrap()["job_id"], previous_id);
+
     let next = loop {
         let message = client.read().await;
         if message["method"] == "mining.notify" {
             break message["params"].clone();
         }
     };
-    assert!(
-        rig.node.templates() > fetched,
-        "the pool fetched other work instead of handing out the template the block was found on"
-    );
+    assert_ne!(next["job_id"], previous_id);
     assert_eq!(next["single_block"], true);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();

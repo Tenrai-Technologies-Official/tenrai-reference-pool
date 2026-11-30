@@ -62,7 +62,8 @@ where
                         .window_work(template.network_difficulty()),
                     fee_bps: self.hub.config.fees.bps(key.mode),
                 });
-                let receipt = match self
+                let prefetched = accepted.block && self.request_replacement(template.id);
+                let receipt = self
                     .hub
                     .record_share(
                         AcceptedWork {
@@ -85,8 +86,11 @@ where
                         },
                         accepted.pending,
                     )
-                    .await
-                {
+                    .await;
+                if prefetched && receipt.is_err() {
+                    self.cancel_replacement();
+                }
+                let receipt = match receipt {
                     Ok(receipt) => receipt,
                     Err(AcceptanceError::Busy) => {
                         let nonce = accepted.header[248..280]

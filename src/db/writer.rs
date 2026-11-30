@@ -13,7 +13,7 @@ const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 8_192;
 /// Writes are batched for up to this long; every commit rewrites the pages it touched.
 const FLUSH_DELAY: Duration = Duration::from_secs(1);
-const ACCEPT_FLUSH_DELAY: Duration = Duration::from_millis(20);
+const ACCEPT_FLUSH_DELAY: Duration = Duration::from_millis(5);
 const SLOW_COMMIT: Duration = Duration::from_millis(500);
 /// Rows deleted per rule and `TrimBlocks` call, which keeps commits short.
 pub const TRIM_ROWS: usize = 500;
@@ -298,7 +298,11 @@ fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, ids: &Block
                     batch.push(op);
                 }
                 Err(mpsc::error::TryRecvError::Empty) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(10)),
+                    );
                 }
                 Err(_) => break,
             }
