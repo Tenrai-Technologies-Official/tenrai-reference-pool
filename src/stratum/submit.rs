@@ -139,6 +139,9 @@ where
                     .await?;
                 if let Some(notice) = notice {
                     self.send(ServerMessage::Notify(notice)).await?;
+                    if receipt.fresh && !retargeted {
+                        self.arm_transaction_standby();
+                    }
                 } else if retired {
                     self.fill().await?;
                 }

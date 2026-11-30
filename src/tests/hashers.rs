@@ -6,6 +6,21 @@ use crate::{
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[test]
+fn optional_template_leases_limit_start_rate_and_outstanding_reservations() {
+    let mut leases = OptionalLeases::default();
+    let now = Instant::now();
+    for index in 0..MAX_OPTIONAL_LEASES {
+        let at = now + LEASE_PROBE_SPACING * index as u32;
+        assert!(leases.start(at));
+        assert!(!leases.start(at + Duration::from_millis(1)));
+    }
+    assert!(!leases.start(now + LEASE_PROBE_SPACING * MAX_OPTIONAL_LEASES as u32));
+    assert!(!leases.start(now + TEMPLATE_LEASE));
+    assert!(leases.start(now + TEMPLATE_LEASE + LEASE_PROBE_TIMEOUT));
+    assert_eq!(leases.ends.len(), MAX_OPTIONAL_LEASES);
+}
+
 fn hashers(mode: TenQMode, free: fn() -> Option<u64>) -> Arc<Hashers> {
     let profile = profile_for(Network::Development);
     Arc::new(Hashers::for_test(profile, CHAIN, mode, 2, true).with_free_memory(free))

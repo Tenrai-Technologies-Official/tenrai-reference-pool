@@ -1,0 +1,291 @@
+use super::*;
+use std::collections::VecDeque;
+
+fn is_leased(job: &Value) -> bool {
+    job["header"]
+        .as_str()
+        .unwrap()
+        .contains(&LEASED_ROOT.to_hex())
+}
+
+fn append(jobs: &mut VecDeque<Value>, message: &Value) {
+    assert_eq!(
+        message["params"]["replaces"],
+        jobs.back().unwrap()["job_id"]
+    );
+    let job = message["params"]["job"].clone();
+    assert!(jobs.iter().all(|known| known["job_id"] != job["job_id"]));
+    jobs.push_back(job);
+}
+
+async fn fill_window(client: &mut Client, jobs: &mut VecDeque<Value>, length: usize) {
+    while jobs.len() < length {
+        let message = client.read().await;
+        if message["method"] == "mining.standby" {
+            append(jobs, &message);
+        }
+    }
+}
+
+async fn submit(client: &mut Client, jobs: &VecDeque<Value>, id: u64) -> (Value, Hash384) {
+    let job = jobs.front().unwrap();
+    let (nonce, block) = client.block_proof(job, 0);
+    let params = json!(["rig", job["job_id"], hex::encode(nonce)]);
+    client
+        .writer
+        .write_all(
+            (json!({"id":id,"method":"mining.submit","params":params}).to_string() + "\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    (params, block)
+}
+
+async fn confirm(client: &mut Client, jobs: &mut VecDeque<Value>, id: u64) {
+    let mut accepted = false;
+    loop {
+        let message = client.read().await;
+        if message["id"] == id {
+            assert_eq!(message["result"], true, "{message}");
+            accepted = true;
+        } else if message["method"] == "mining.standby" {
+            append(jobs, &message);
+        } else if message["method"] == "mining.notify" {
+            assert!(
+                accepted,
+                "the ordinary notice confirms a durable predecessor"
+            );
+            jobs.pop_front().unwrap();
+            assert_eq!(message["params"], *jobs.front().unwrap());
+            return;
+        }
+    }
+}
+
+async fn prepare(rig: &Rig) -> (Client, VecDeque<Value>) {
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6])).await["result"],
+        true
+    );
+    client.mine_block(0).await;
+    let mut jobs = loop {
+        let message = client.read().await;
+        if message["method"] == "mining.notify" {
+            break VecDeque::from([message["params"].clone()]);
+        }
+    };
+    fill_window(&mut client, &mut jobs, 7).await;
+    (client, jobs)
+}
+
+async fn get_browser_job(url: &str, origin: &str) -> Value {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest, http::header::ORIGIN},
+    };
+
+    let mut socket = until("the browser mining socket", async || {
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(ORIGIN, origin.parse().unwrap());
+        connect_async(request).await.ok().map(|(stream, _)| stream)
+    })
+    .await;
+    let subscription = json!({"id":1,"method":"mining.subscribe","params":[
+        "flow-browser/1","flow",crate::pow::tenq::ALGORITHM_ID,crate::pow::tenq::SPEC_REVISION]});
+    let authorization = json!({"id":2,"method":"mining.authorize","params":[format!("{}.browser", address(10)), "x"]});
+    for request in [subscription, authorization] {
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+    }
+    loop {
+        let message = tokio::time::timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        if value["id"] == 1 {
+            assert!(value["result"].get("standby_window").is_none());
+        }
+        if value["method"] == "mining.notify" {
+            return value["params"].clone();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_native_winner_gets_one_exclusive_leased_tail() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (mut client, mut jobs) = prepare(&rig).await;
+    let before = {
+        let mut chain = rig.node.chain.lock().unwrap();
+        chain.leased = true;
+        chain.transaction_templates
+    };
+
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (submitted, _) = submit(&mut client, &jobs, 6901).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.node.chain.lock().unwrap().transaction_templates, before);
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    confirm(&mut client, &mut jobs, 6901).await;
+    fill_window(&mut client, &mut jobs, 7).await;
+    assert!(jobs.iter().all(|job| !is_leased(job)));
+
+    let duplicate = client.call("mining.submit", submitted).await;
+    assert_eq!(duplicate["result"], true);
+    assert_eq!(rig.node.chain.lock().unwrap().transaction_templates, before);
+
+    submit(&mut client, &jobs, 6902).await;
+    confirm(&mut client, &mut jobs, 6902).await;
+    fill_window(&mut client, &mut jobs, 7).await;
+    assert_eq!(jobs.iter().filter(|job| is_leased(job)).count(), 1);
+    assert!(is_leased(jobs.back().unwrap()));
+    assert_eq!(
+        rig.node.chain.lock().unwrap().transaction_templates,
+        before + 1
+    );
+
+    let mut next_id = 6903;
+    while !is_leased(jobs.front().unwrap()) {
+        submit(&mut client, &jobs, next_id).await;
+        confirm(&mut client, &mut jobs, next_id).await;
+        next_id += 1;
+    }
+    let (_, block) = submit(&mut client, &jobs, next_id).await;
+    loop {
+        let answer = client.read().await;
+        if answer["id"] == next_id {
+            assert_eq!(answer["result"], true, "{answer}");
+            break;
+        }
+    }
+    until("the leased block is delivered", async || {
+        rig.node.candidates().contains(&block).then_some(())
+    })
+    .await;
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_optional_template_keeps_normal_jobs_and_the_empty_window_available() {
+    let mut rig = rig().await;
+    let origin = "https://miner.example";
+    rig.config.web_origins = crate::stratum::WebOrigins::parse(&[origin.into()]).unwrap();
+    rig.config.listeners[1].web = true;
+    let browser = format!("ws://{}/", rig.config.listeners[1].address);
+    let (stop, pool) = start(&rig.config);
+    let (mut client, mut jobs) = prepare(&rig).await;
+    submit(&mut client, &jobs, 6911).await;
+    confirm(&mut client, &mut jobs, 6911).await;
+    fill_window(&mut client, &mut jobs, 7).await;
+    let (started, waiting) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    {
+        let mut chain = rig.node.chain.lock().unwrap();
+        chain.leased = true;
+        chain.next_transaction_template = Some((started, paused));
+    }
+
+    submit(&mut client, &jobs, 6912).await;
+    confirm(&mut client, &mut jobs, 6912).await;
+    tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+    let (legacy, browser) = tokio::join!(
+        async {
+            let mut legacy = Client::connect(rig.config.listeners[0].address.port()).await;
+            legacy.login(&format!("{}.plain", address(9))).await;
+            legacy.job.unwrap()
+        },
+        get_browser_job(&browser, origin)
+    );
+    assert!(is_leased(&legacy));
+    assert!(is_leased(&browser));
+    fill_window(&mut client, &mut jobs, 7).await;
+    assert!(jobs.iter().all(|job| !is_leased(job)));
+    let _ = release.send(());
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_or_old_cut_tail_cannot_replace_its_confirmed_parent() {
+    for expires in [true, false] {
+        let rig = rig().await;
+        let (stop, pool) = start(&rig.config);
+        let (mut client, mut jobs) = prepare(&rig).await;
+        rig.node.chain.lock().unwrap().leased = true;
+        for id in [6921, 6922] {
+            submit(&mut client, &jobs, id).await;
+            confirm(&mut client, &mut jobs, id).await;
+            fill_window(&mut client, &mut jobs, 7).await;
+        }
+        let tail = jobs.back().unwrap().clone();
+        assert!(is_leased(&tail));
+        let mut id = 6923;
+        while jobs.len() > 2 {
+            submit(&mut client, &jobs, id).await;
+            confirm(&mut client, &mut jobs, id).await;
+            id += 1;
+        }
+        rig.node.chain.lock().unwrap().leased = false;
+        let mut prior = None;
+        if expires {
+            tokio::time::sleep(crate::work::TEMPLATE_LEASE).await;
+            let (params, _) = submit(&mut client, &jobs, id).await;
+            prior = Some(params);
+        } else {
+            rig.node.cut(&[]);
+        }
+        let mut accepted = false;
+        loop {
+            let row = client.read().await;
+            if row["id"] == id {
+                assert_eq!(row["result"], true, "{row}");
+                accepted = true;
+            } else if row["method"] == "mining.notify" {
+                let offer = &row["params"];
+                assert_ne!(offer["job_id"], tail["job_id"]);
+                if expires
+                    || offer["registration_height"].as_u64() > tail["registration_height"].as_u64()
+                {
+                    assert!(!is_leased(offer));
+                    break;
+                }
+            }
+        }
+        let replay = if let Some(prior) = prior {
+            assert!(accepted);
+            prior
+        } else {
+            let (prior, _) = submit(&mut client, &jobs, id).await;
+            loop {
+                let row = client.read().await;
+                if row["id"] == id {
+                    assert_eq!(row["result"], true, "{row}");
+                    break;
+                }
+                assert_ne!(row["params"]["job_id"], tail["job_id"]);
+            }
+            prior
+        };
+        assert_eq!(client.call("mining.submit", replay).await["result"], true);
+        let _ = stop.send(());
+        pool.await.unwrap().unwrap();
+    }
+}

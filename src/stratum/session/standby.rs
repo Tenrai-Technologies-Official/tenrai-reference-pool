@@ -1,6 +1,7 @@
 use super::{
-    AsyncRead, AsyncWrite, Hash384, Job, JobNotice, MAX_STANDBY_WINDOW, PendingWork, Result,
-    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Work, next_work, target_for,
+    AsyncRead, AsyncWrite, Hash384, Job, JobNotice, MAX_STANDBY_WINDOW, Mode, PendingWork, Result,
+    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work, next_work,
+    target_for,
 };
 use crate::db::accepted::{AcceptanceError, AcceptedReceipt, AcceptedWork, pending::WorkLease};
 use std::{
@@ -14,6 +15,7 @@ const MAX_TEMPLATES: usize = 256;
 pub(super) struct Standby {
     window: usize,
     armed: bool,
+    transaction_candidate: bool,
     pub(super) pending: Option<PendingWork>,
     ready: VecDeque<PreparedJob>,
     anchor: Option<Hash384>,
@@ -46,6 +48,7 @@ impl Standby {
     pub(super) fn discard(&mut self) {
         self.pending = None;
         self.ready.clear();
+        self.transaction_candidate = false;
     }
 
     fn take_delivered(&mut self) -> Option<Arc<Work>> {
@@ -82,6 +85,11 @@ where
             || self.standby.pending.is_some()
             || self.standby.ready.len() >= self.standby.window
             || self.standby.issued.len() >= MAX_TEMPLATES
+            || self
+                .standby
+                .ready
+                .back()
+                .is_some_and(|tail| tail.job.work.template.transactions > 0)
         {
             return;
         }
@@ -91,13 +99,31 @@ where
         if tail.template.registration_height != self.hub.registration_height() {
             return;
         }
-        if let Some(answer) =
-            self.hub
+        let with_transactions = self.standby.transaction_candidate
+            && self.standby.ready.len() >= 2
+            && self
                 .work
-                .request_standby(tail, self.spent_empty, self.standby.issued.clone())
-        {
+                .as_ref()
+                .is_some_and(|work| work.template.transactions == 0);
+        if let Some(answer) = self.hub.work.request_standby(
+            tail,
+            self.spent_empty,
+            self.standby.issued.clone(),
+            with_transactions,
+        ) {
+            self.standby.transaction_candidate &= !with_transactions;
             self.standby.pending = Some((answer, TokioInstant::now() + WORK_WAIT));
         }
+    }
+
+    pub(in crate::stratum) fn arm_transaction_standby(&mut self) {
+        if self.transaction_standby_enabled() {
+            self.standby.transaction_candidate = true;
+        }
+    }
+
+    fn transaction_standby_enabled(&self) -> bool {
+        self.standby.window >= 3 && self.mode == Mode::Pplns && matches!(&self.wire, Wire::V1(_))
     }
 
     pub(in crate::stratum) fn refill_while_recording(
@@ -200,12 +226,13 @@ where
     }
 
     fn standby_usable(&self, work: &Work) -> bool {
-        work.template.transactions == 0
+        (work.template.transactions == 0 || self.transaction_standby_enabled())
             && work.template.registration_height == self.hub.registration_height()
             && work.fetched.elapsed() < TEMPLATE_LEASE
             && self.spent_empty != Some(work.template.id)
             && self.work.as_ref().is_some_and(|active| {
                 active.template.id != work.template.id
+                    && active.template.registration_height == work.template.registration_height
                     && active.template.work_ref == work.template.work_ref
                     && active.template.epoch == work.template.epoch
                     && active.template.target == work.template.target

@@ -75,6 +75,7 @@ async fn http_work_identity_is_checked_before_tables_and_enables_prefetch() {
         retry_at: None,
         filler: Filler::default(),
         filler_due: true,
+        optional_leases: OptionalLeases::default(),
     };
 
     let Err(error) = source.fetch(0).await else {

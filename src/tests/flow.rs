@@ -64,6 +64,8 @@ struct Chain {
     leased: bool,
     duplicate_next_template: bool,
     next_empty_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    next_transaction_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    transaction_templates: u64,
     submit_busy: bool,
 }
 
@@ -251,7 +253,8 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
         let pause = if max_transactions == 0 {
             chain.next_empty_template.take()
         } else {
-            None
+            chain.transaction_templates += 1;
+            chain.next_transaction_template.take()
         };
         (chain.height, issue, leased, pause)
     };
@@ -785,6 +788,9 @@ mod compound;
 
 #[path = "flow/cases.rs"]
 mod cases;
+
+#[path = "flow/standby_transactions.rs"]
+mod standby_transactions;
 
 #[path = "flow/genesis.rs"]
 mod genesis;

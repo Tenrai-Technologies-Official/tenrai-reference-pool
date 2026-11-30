@@ -11,6 +11,7 @@ use crate::{
     stats::Stats,
 };
 use anyhow::{Context, Result, anyhow};
+use futures_util::future::BoxFuture;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
@@ -34,6 +35,9 @@ const PREVIOUS_EPOCH_HEIGHTS: u64 = 64;
 const SPARE_MEMORY_BYTES: u64 = 512 << 20;
 const DATASET_RETRY: Duration = Duration::from_secs(60);
 const MAX_TRANSACTIONS: usize = 64;
+const LEASE_PROBE_TIMEOUT: Duration = Duration::from_millis(60);
+const LEASE_PROBE_SPACING: Duration = Duration::from_millis(125);
+const MAX_OPTIONAL_LEASES: usize = 32;
 
 pub struct Work {
     pub template: Template,
@@ -42,6 +46,14 @@ pub struct Work {
 }
 
 type Reply = oneshot::Sender<Result<Arc<Work>, String>>;
+type LeaseProbe = BoxFuture<'static, (Request, Option<Arc<Work>>)>;
+
+async fn next_probe(probe: &mut Option<LeaseProbe>) -> (Request, Option<Arc<Work>>) {
+    match probe {
+        Some(probe) => probe.await,
+        None => std::future::pending().await,
+    }
+}
 
 struct Request {
     reply: Reply,
@@ -50,21 +62,51 @@ struct Request {
     standby: Option<StandbyRequest>,
 }
 
+#[derive(Clone, Copy)]
 struct StandbyRequest {
     work_ref: Hash384,
     height: u64,
     after: Instant,
+    epoch: u32,
+    target: [u8; 32],
+    with_transactions: bool,
 }
 
 impl Request {
     fn accepts(&self, work: &Work) -> bool {
+        (self.standby.is_none() || work.template.transactions == 0) && self.matches(work)
+    }
+
+    fn matches(&self, work: &Work) -> bool {
         !self.excluded.contains(&Some(work.template.id))
             && !self.issued.contains(&work.template.id)
             && self.standby.as_ref().is_none_or(|request| {
-                work.template.transactions == 0
+                work.template.height() == request.height
                     && work.template.work_ref == request.work_ref
                     && work.fetched > request.after
             })
+    }
+}
+
+#[derive(Default)]
+struct OptionalLeases {
+    ends: VecDeque<Instant>,
+    next_start: Option<Instant>,
+}
+
+impl OptionalLeases {
+    fn start(&mut self, now: Instant) -> bool {
+        while self.ends.front().is_some_and(|end| *end <= now) {
+            self.ends.pop_front();
+        }
+        if self.ends.len() >= MAX_OPTIONAL_LEASES || self.next_start.is_some_and(|next| now < next)
+        {
+            return false;
+        }
+        self.next_start = Some(now + LEASE_PROBE_SPACING);
+        self.ends
+            .push_back(now + LEASE_PROBE_TIMEOUT + TEMPLATE_LEASE);
+        true
     }
 }
 
@@ -111,6 +153,7 @@ impl WorkSource {
             retry_at: None,
             filler: Arc::clone(&filler),
             filler_due: true,
+            optional_leases: OptionalLeases::default(),
         };
         let control = SourceControl::start(source, receiver, block_rate);
         Self {
@@ -156,6 +199,7 @@ impl WorkSource {
         current: &Work,
         spent: Option<Hash384>,
         issued: BTreeSet<Hash384>,
+        with_transactions: bool,
     ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
         self.queue(
             [spent, Some(current.template.id)],
@@ -164,6 +208,9 @@ impl WorkSource {
                 work_ref: current.template.work_ref,
                 height: current.template.height(),
                 after: current.fetched,
+                epoch: current.template.epoch,
+                target: current.template.target,
+                with_transactions,
             }),
         )
     }
@@ -209,6 +256,7 @@ struct Source {
     retry_at: Option<Instant>,
     filler: Filler,
     filler_due: bool,
+    optional_leases: OptionalLeases,
 }
 
 impl Source {
@@ -219,6 +267,7 @@ impl Source {
         let mut sync = interval(SYNC_CHECK);
         sync.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heights = self.heights.subscribe();
+        let mut probe = None;
         loop {
             tokio::select! {
                 request = requests.recv() => match request {
@@ -235,11 +284,15 @@ impl Source {
                 }
                 _ = ticker.tick(), if !self.pending.is_empty() || self.filler_due => {
                     if !self.pending.is_empty() {
-                        self.serve().await;
+                        self.serve(&mut probe).await;
                     }
                     if self.filler_due {
                         self.refill().await;
                     }
+                }
+                (request, work) = next_probe(&mut probe) => {
+                    probe = None;
+                    self.finish_probe(request, work);
                 }
                 _ = sync.tick() => self.check_sync().await,
             }
@@ -264,7 +317,7 @@ impl Source {
         }
     }
 
-    async fn serve(&mut self) {
+    async fn serve(&mut self, probe: &mut Option<LeaseProbe>) {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
@@ -280,6 +333,15 @@ impl Source {
             return;
         }
         let active = self.pending.iter().any(|request| request.standby.is_none());
+        if !active
+            && !self.filler_due
+            && self.retry_at.is_none()
+            && probe.is_none()
+            && let Some(started) = self.probe(height)
+        {
+            *probe = Some(started);
+            return;
+        }
         match self.fetch(if active { MAX_TRANSACTIONS } else { 0 }).await {
             Ok(work) => {
                 self.retry_at = None;
@@ -338,6 +400,70 @@ impl Source {
                     ),
                 }
             }
+        }
+    }
+
+    fn probe(&mut self, height: u64) -> Option<LeaseProbe> {
+        let (index, standby) = self
+            .pending
+            .iter()
+            .enumerate()
+            .find_map(|(index, request)| {
+                let standby = request.standby?;
+                (standby.with_transactions && standby.height == height).then_some((index, standby))
+            })?;
+        let hasher = self.hashers.get(standby.epoch)?;
+        let started = Instant::now();
+        if !self.optional_leases.start(started) {
+            return None;
+        }
+        let request = self.pending.remove(index)?;
+        let node = self.node.clone();
+        let (address, lock) = self.payout.clone();
+        let chain = self.chain_id;
+        Some(Box::pin(async move {
+            let deadline = tokio::time::Instant::from_std(started + LEASE_PROBE_TIMEOUT);
+            let answer =
+                tokio::time::timeout_at(deadline, node.template(&address, MAX_TRANSACTIONS)).await;
+            let work = match answer {
+                Ok(Ok(response)) if started.elapsed() < LEASE_PROBE_TIMEOUT => {
+                    Template::parse(response, chain, &lock)
+                        .ok()
+                        .filter(|template| {
+                            template.work_ref == standby.work_ref
+                                && template.height() == standby.height
+                                && template.epoch == standby.epoch
+                                && template.target == standby.target
+                        })
+                        .map(|template| {
+                            Arc::new(Work {
+                                template,
+                                hasher,
+                                fetched: started,
+                            })
+                        })
+                }
+                _ => None,
+            };
+            (request, work)
+        }))
+    }
+
+    fn finish_probe(&mut self, mut request: Request, work: Option<Arc<Work>>) {
+        if request.reply.is_closed() {
+            return;
+        }
+        if let Some(work) = work
+            && work.template.height() == *self.heights.borrow()
+            && work.fetched.elapsed() < TEMPLATE_LEASE
+            && request.matches(&work)
+        {
+            let _ = request.reply.send(Ok(work));
+        } else {
+            if let Some(standby) = &mut request.standby {
+                standby.with_transactions = false;
+            }
+            self.take(request);
         }
     }
 
