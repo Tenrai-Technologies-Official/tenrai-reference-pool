@@ -444,7 +444,7 @@ pub struct Hashers {
     building: AsyncMutex<()>,
     lifetime: Arc<BuildLifetime>,
     reported: Mutex<BTreeSet<(u32, bool)>>,
-    retried: Mutex<Option<Instant>>,
+    retried: Mutex<BTreeMap<u32, Instant>>,
 }
 
 /// A missing memory estimate allows the build to proceed.
@@ -493,7 +493,7 @@ impl Hashers {
             building: AsyncMutex::new(()),
             lifetime: Arc::new(BuildLifetime::new(owner)),
             reported: Mutex::new(BTreeSet::new()),
-            retried: Mutex::new(None),
+            retried: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -517,7 +517,8 @@ impl Hashers {
         if let Some(hasher) = self.get(epoch) {
             return Ok(hasher);
         }
-        let (hasher, missing) = self.build(epoch, 0).await?;
+        let spare = (self.mode == TenQMode::Full).then_some(0);
+        let (hasher, missing) = self.build(epoch, spare, None).await?;
         if let Some(missing) = missing {
             self.report(epoch, false, &missing);
         }
@@ -534,9 +535,13 @@ impl Hashers {
     }
 
     /// Build the epoch cache and a full dataset if memory allows.
-    async fn build(&self, epoch: u32, spare: u64) -> Result<(Hasher, Option<Missing>)> {
-        let (profile, chain, mode, threads, free) =
-            (self.profile, self.chain, self.mode, self.threads, self.free);
+    async fn build(
+        &self,
+        epoch: u32,
+        spare: Option<u64>,
+        cached: Option<Arc<Hasher>>,
+    ) -> Result<(Hasher, Option<Missing>)> {
+        let (profile, chain, threads, free) = (self.profile, self.chain, self.threads, self.free);
         let started = Instant::now();
         let lease = self.lifetime.begin().await?;
         #[cfg(test)]
@@ -546,11 +551,14 @@ impl Hashers {
             if let Some(hook) = hook {
                 hook.wait();
             }
-            let mut hasher = Hasher::light(profile, chain, epoch)?;
+            let mut hasher = match cached {
+                Some(hasher) => hasher.reuse_cache(),
+                None => Hasher::light(profile, chain, epoch)?,
+            };
             hasher.bind_process_owner(lease.process_owner());
-            if mode == TenQMode::Light {
+            let Some(spare) = spare else {
                 return Some((hasher, None, lease));
-            }
+            };
             let missing = match room(profile, spare, free()) {
                 Ok(()) => {
                     tracing::info!("building the TenQ dataset for epoch {epoch}");
@@ -609,22 +617,29 @@ impl Hashers {
         if let Ok(mut reported) = self.reported.lock() {
             reported.retain(|(known, _)| *known >= epoch);
         }
+        if let Ok(mut retried) = self.retried.lock() {
+            retried.retain(|known, _| *known >= epoch);
+        }
         // Check the chain and work version as well as the height.
-        if self.get(epoch).is_none() {
+        let Some(current) = self.get(epoch) else {
+            return;
+        };
+        let current_lacks_dataset = self.lacks_dataset(&current);
+        if current_lacks_dataset && self.retry_due(epoch) {
+            self.in_background(epoch, false);
             return;
         }
         let Some(next) = epoch.checked_add(1) else {
             return;
         };
         let near = epoch_start(next).saturating_sub(height) <= PREFETCH_HEIGHTS;
-        if self.prefetch && near && self.get(next).is_none() {
-            self.in_background(next, true);
-        } else if self
-            .get(epoch)
-            .is_some_and(|hasher| self.lacks_dataset(&hasher))
-            && self.retry_due()
+        if self.prefetch
+            && near
+            && self.get(next).is_none_or(|hasher| {
+                !current_lacks_dataset && self.lacks_dataset(&hasher) && self.retry_due(next)
+            })
         {
-            self.in_background(epoch, false);
+            self.in_background(next, true);
         }
     }
 
@@ -632,16 +647,12 @@ impl Hashers {
         self.mode == TenQMode::Full && !hasher.is_full()
     }
 
-    fn retry_due(&self) -> bool {
-        let Ok(mut retried) = self.retried.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        if retried.is_some_and(|at| now.duration_since(at) < DATASET_RETRY) {
-            return false;
-        }
-        *retried = Some(now);
-        true
+    fn retry_due(&self, epoch: u32) -> bool {
+        self.retried.lock().is_ok_and(|retried| {
+            retried
+                .get(&epoch)
+                .is_none_or(|at| at.elapsed() >= DATASET_RETRY)
+        })
     }
 
     fn in_background(self: &Arc<Self>, epoch: u32, ahead: bool) {
@@ -664,17 +675,31 @@ impl Hashers {
     async fn prepare(&self, epoch: u32, ahead: bool) -> Result<()> {
         self.lifetime.ensure_open()?;
         let _building = self.building.lock().await;
-        match self.get(epoch) {
-            Some(hasher) if ahead || !self.lacks_dataset(&hasher) => return Ok(()),
-            Some(_) if room(self.profile, SPARE_MEMORY_BYTES, (self.free)()).is_err() => {
-                return Ok(());
-            }
-            _ => {}
+        let cached = self.get(epoch);
+        let build_dataset = self.mode == TenQMode::Full
+            && (!ahead || self.get(epoch - 1).is_some_and(|current| current.is_full()));
+        if cached
+            .as_ref()
+            .is_some_and(|hasher| !build_dataset || hasher.is_full() || !self.retry_due(epoch))
+        {
+            return Ok(());
         }
-        let (hasher, missing) = self.build(epoch, SPARE_MEMORY_BYTES).await?;
+        if build_dataset && let Ok(mut retried) = self.retried.lock() {
+            retried.insert(epoch, Instant::now());
+        }
+        let reuse_cache = cached.is_some();
+        let (hasher, missing) = self
+            .build(epoch, build_dataset.then_some(SPARE_MEMORY_BYTES), cached)
+            .await?;
         match missing {
-            Some(missing) if ahead => self.report(epoch, true, &missing),
-            Some(_) => return Ok(()),
+            Some(missing) => {
+                if ahead {
+                    self.report(epoch, true, &missing);
+                }
+                if reuse_cache {
+                    return Ok(());
+                }
+            }
             None if !ahead => tracing::info!(
                 "the TenQ dataset for epoch {epoch} is ready; shares are checked with it again"
             ),

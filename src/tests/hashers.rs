@@ -36,7 +36,7 @@ async fn without_room_shares_are_checked_light_and_the_dataset_follows() {
         "no second try within the retry interval"
     );
 
-    *hashers.retried.lock().unwrap() = None;
+    hashers.retried.lock().unwrap().remove(&0);
     hashers.advance(3);
     settled(&hashers).await;
     let full = hashers.get(0).unwrap();
@@ -54,14 +54,81 @@ async fn without_room_shares_are_checked_light_and_the_dataset_follows() {
 }
 
 #[tokio::test]
-async fn the_next_epoch_without_spare_memory_is_kept_with_its_cache() {
-    let hashers = hashers(TenQMode::Full, || Some(64 << 20));
-    assert!(hashers.ensure(0).await.unwrap().is_full());
+async fn a_prefetched_cache_is_upgraded_once_when_memory_returns() {
+    static FREE: AtomicU64 = AtomicU64::new(64 << 20);
+    let hashers = hashers(TenQMode::Full, || Some(FREE.load(Ordering::Relaxed)));
+    let current = hashers.ensure(0).await.unwrap();
+    assert!(current.is_full());
 
+    let start = epoch_start(1);
+    hashers.advance(start - 4);
+    settled(&hashers).await;
+    let light = hashers.get(1).unwrap();
+    assert!(!light.is_full());
+
+    FREE.store(u64::MAX, Ordering::Relaxed);
+    hashers.advance(start - 3);
+    assert!(!hashers.lifetime.prefetch_running());
+    assert!(Arc::ptr_eq(&light, &hashers.get(1).unwrap()));
+
+    hashers
+        .retried
+        .lock()
+        .unwrap()
+        .insert(1, Instant::now() - DATASET_RETRY);
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    hashers.lifetime.pause_next(entered, blocked);
+    hashers.advance(start - 2);
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    hashers.advance(start - 1);
+    assert!(Arc::ptr_eq(&light, &hashers.ensure(1).await.unwrap()));
+    assert!(Arc::ptr_eq(&current, &hashers.get(0).unwrap()));
+    release.send(()).unwrap();
+    settled(&hashers).await;
+
+    let full = hashers.get(1).unwrap();
+    assert!(full.is_full());
+    assert!(!light.is_full());
+    hashers.advance(start);
+    assert!(!hashers.lifetime.prefetch_running());
+    assert!(Arc::ptr_eq(&full, &hashers.get(1).unwrap()));
+}
+
+#[tokio::test]
+async fn the_current_epoch_gets_the_dataset_before_the_prefetched_cache() {
+    static FREE: AtomicU64 = AtomicU64::new(0);
+    let hashers = hashers(TenQMode::Full, || Some(FREE.load(Ordering::Relaxed)));
+    assert!(!hashers.ensure(0).await.unwrap().is_full());
+    let height = epoch_start(1) - 5;
+    hashers.advance(height);
+    settled(&hashers).await;
+    hashers.advance(height + 1);
+    settled(&hashers).await;
+    assert!(!hashers.get(1).unwrap().is_full());
+
+    FREE.store(u64::MAX, Ordering::Relaxed);
+    hashers.advance(height + 2);
+    assert!(!hashers.lifetime.prefetch_running());
+    hashers.retried.lock().unwrap().remove(&0);
+    hashers.advance(height + 3);
+    settled(&hashers).await;
+    assert!(hashers.get(0).unwrap().is_full());
+    assert!(!hashers.get(1).unwrap().is_full());
+}
+
+#[tokio::test]
+async fn light_mode_prefetch_uses_only_the_cache() {
+    let hashers = hashers(TenQMode::Light, || {
+        panic!("light mode never checks dataset memory")
+    });
+    assert!(!hashers.ensure(0).await.unwrap().is_full());
     hashers.advance(epoch_start(1) - 2);
     settled(&hashers).await;
     assert!(!hashers.get(1).unwrap().is_full());
-    assert!(hashers.get(0).unwrap().is_full());
 }
 
 #[tokio::test]

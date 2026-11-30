@@ -22,7 +22,7 @@ pub fn available_memory_bytes() -> io::Result<u64> {
     macos_memory::available_memory_bytes()
 }
 
-/// Returns the bytes of physical memory available.
+/// Returns available physical bytes within the process commit limit.
 #[cfg(windows)]
 pub fn available_memory_bytes() -> io::Result<u64> {
     windows_memory::available_memory_bytes()

@@ -11,7 +11,7 @@ pub mod template;
 pub mod tenq;
 
 use crate::chain::Network;
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 pub const PREIMAGE_BYTES: usize = tenq::POW_PREIMAGE_BYTES;
 
@@ -43,7 +43,7 @@ pub struct Hasher {
     chain: [u8; 48],
     epoch: u32,
     seed: [u8; 64],
-    cache: Vec<u32>,
+    cache: Arc<Vec<u32>>,
     dataset: Option<Vec<u32>>,
     // Drop the allocations before releasing the process lease.
     _process_owner: Option<crate::db::ProcessLease>,
@@ -102,10 +102,19 @@ impl Hasher {
             chain,
             epoch,
             seed: tenq::epoch_seed(profile, &chain, epoch)?,
-            cache: tenq::make_cache(profile, &chain, epoch)?,
+            cache: Arc::new(tenq::make_cache(profile, &chain, epoch)?),
             dataset: None,
             _process_owner: None,
         })
+    }
+
+    pub(crate) fn reuse_cache(&self) -> Self {
+        Self {
+            cache: Arc::clone(&self.cache),
+            dataset: None,
+            _process_owner: None,
+            ..*self
+        }
     }
 
     pub(crate) fn bind_process_owner(&mut self, owner: Option<crate::db::ProcessLease>) {
