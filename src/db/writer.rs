@@ -13,7 +13,7 @@ const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 8_192;
 /// Writes are batched for up to this long; every commit rewrites the pages it touched.
 const FLUSH_DELAY: Duration = Duration::from_secs(1);
-const ACCEPT_FLUSH_DELAY: Duration = Duration::from_millis(5);
+const SHORT_FLUSH_DELAY: Duration = Duration::from_millis(5);
 const SLOW_COMMIT: Duration = Duration::from_millis(500);
 /// Rows deleted per rule and `TrimBlocks` call, which keeps commits short.
 pub const TRIM_ROWS: usize = 500;
@@ -290,16 +290,16 @@ fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, ids: &Block
     while let Some(first) = receiver.blocking_recv() {
         let mut batch = vec![first];
         let mut deadline = Instant::now()
-            + if matches!(batch[0], Op::AcceptWork { .. } | Op::ReplayWork { .. }) {
-                ACCEPT_FLUSH_DELAY
+            + if batch[0].flush_soon() {
+                SHORT_FLUSH_DELAY
             } else {
                 FLUSH_DELAY
             };
         while batch.len() < MAX_BATCH && !batch.iter().any(Op::urgent) {
             match receiver.try_recv() {
                 Ok(op) => {
-                    if matches!(op, Op::AcceptWork { .. } | Op::ReplayWork { .. }) {
-                        deadline = deadline.min(Instant::now() + ACCEPT_FLUSH_DELAY);
+                    if op.flush_soon() {
+                        deadline = deadline.min(Instant::now() + SHORT_FLUSH_DELAY);
                     }
                     batch.push(op);
                 }
