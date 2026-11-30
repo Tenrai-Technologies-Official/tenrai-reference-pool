@@ -286,6 +286,29 @@ async fn opted_in_pair(rig: &Rig) -> (Client, Value, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_request_checks_for_transactions_after_an_empty_standby() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (_standby_client, _, standby) = opted_in_pair(&rig).await;
+    rig.node.chain.lock().unwrap().leased = true;
+
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(9))).await;
+    let job = client.job.unwrap();
+    assert_eq!(job["registration_height"], standby["registration_height"]);
+    assert!(
+        job["header"]
+            .as_str()
+            .unwrap()
+            .contains(&LEASED_ROOT.to_hex()),
+        "the active template must include transactions available in the same cut"
+    );
+
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn standby_requires_the_predecessor_and_both_acknowledgements_are_durable() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

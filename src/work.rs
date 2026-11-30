@@ -190,6 +190,12 @@ impl WorkSource {
     }
 }
 
+struct SharedEmpty {
+    work: Arc<Work>,
+    height: u64,
+    requested_transactions: bool,
+}
+
 struct Source {
     node: NodeClient,
     payout: (String, Lock),
@@ -198,7 +204,7 @@ struct Source {
     heights: watch::Sender<u64>,
     stats: Arc<Stats>,
     pending: VecDeque<Request>,
-    shared: Option<(Arc<Work>, u64)>,
+    shared: Option<SharedEmpty>,
     outage: NodeOutage,
     retry_at: Option<Instant>,
     filler: Filler,
@@ -246,12 +252,13 @@ impl Source {
         }
         let height = *self.heights.borrow();
         match &self.shared {
-            Some((work, at))
-                if *at == height
-                    && work.fetched.elapsed() < TEMPLATE_LEASE
-                    && request.accepts(work) =>
+            Some(shared)
+                if shared.height == height
+                    && (shared.requested_transactions || request.standby.is_some())
+                    && shared.work.fetched.elapsed() < TEMPLATE_LEASE
+                    && request.accepts(&shared.work) =>
             {
-                let _ = request.reply.send(Ok(Arc::clone(work)));
+                let _ = request.reply.send(Ok(Arc::clone(&shared.work)));
             }
             _ => self.pending.push_back(request),
         }
@@ -300,7 +307,11 @@ impl Source {
                         }
                     }
                     self.keep_filler(&work);
-                    self.shared = Some((work, height));
+                    self.shared = Some(SharedEmpty {
+                        work,
+                        height,
+                        requested_transactions: active,
+                    });
                 } else if let Some(index) = self
                     .pending
                     .iter()
