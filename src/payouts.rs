@@ -264,6 +264,7 @@ impl Payouts {
             .min((limits.max_outputs as usize).saturating_sub(1).max(1));
         let subtract = self.settings.fee_payer == FeePayer::Miners;
         let mut reserve = if subtract { 0 } else { FEE_RESERVE };
+        let mut paid = BTreeSet::new();
         for sent in 0..self.settings.batches {
             let payable = self
                 .reader
@@ -272,7 +273,7 @@ impl Payouts {
                     move |connection| read::payable(connection, minimum, limit)
                 })
                 .await?;
-            let (payable, refused) = payable_to(payable, self.network, &self.pool_address);
+            let (mut payable, refused) = payable_to(payable, self.network, &self.pool_address);
             if sent == 0 && !refused.is_empty() {
                 tracing::error!(
                     "{} balances have an address this pool cannot pay and stay unpaid: {}",
@@ -283,27 +284,35 @@ impl Payouts {
             if payable.is_empty() {
                 return Ok(());
             }
+            payable.sort_by_key(|item| paid.contains(&item.0));
             let batch = &payable[..payable.len().min(size)];
             let available = self
                 .available_before_payout()
                 .await
                 .context("cannot read the pool wallet")?;
-            let coverable = self
-                .wallet
-                .largest_outputs(inputs)
-                .await
-                .unwrap_or(available)
-                .min(available);
+            let largest = self.wallet.largest_outputs(inputs).await.ok();
+            let coverable = largest.unwrap_or(available).min(available);
             let mut items = fit(
                 batch,
                 coverable.saturating_sub(reserve),
                 self.settings.minimum,
             );
-            if items.is_empty() {
+            if let Some(largest) = largest
+                && (sent == 0 || items.is_empty())
+            {
                 tracing::info!(
-                    "the pool wallet has {} TRAI available; the next payout waits for more",
-                    format_trai(available)
+                    "the pool wallet has {} TRAI available; its {inputs} largest spendable outputs total {} TRAI",
+                    format_trai(available),
+                    format_trai(largest)
                 );
+            }
+            if items.is_empty() {
+                if largest.is_none() {
+                    tracing::info!(
+                        "the pool wallet has {} TRAI available; the largest spendable outputs could not be read",
+                        format_trai(available)
+                    );
+                }
                 return Ok(());
             }
             let fee = match self.quote(&items, subtract).await {
@@ -346,6 +355,7 @@ impl Payouts {
             if self.send(id, &request_id, &recipients, &miners).await != Sending::Sent {
                 return Ok(());
             }
+            paid.extend(miners);
         }
         Ok(())
     }

@@ -36,6 +36,7 @@ struct FixtureState {
     requests: Vec<String>,
     wallet_methods: Vec<String>,
     balance_faults: VecDeque<(StatusCode, Value)>,
+    largest_output: &'static str,
 }
 
 struct Backend {
@@ -62,6 +63,7 @@ fn backend() -> Arc<Backend> {
             requests: Vec::new(),
             wallet_methods: Vec::new(),
             balance_faults: VecDeque::new(),
+            largest_output: "10.00000000",
         }),
         signing,
         public_key,
@@ -274,7 +276,9 @@ async fn respond(State(backend): State<Arc<Backend>>, request: Request) -> Respo
                     "balance" => {
                         json!({"balance":"10.00000000","available":"10.00000000","outputs":2})
                     }
-                    "outputs" => json!({"outputs":[{"amount":"10.00000000","reserved":false}]}),
+                    "outputs" => {
+                        json!({"snapshot_complete":true,"outputs":[{"amount":state.largest_output,"reserved":false}]})
+                    }
                     "quote_send_many" => {
                         json!({"unsigned":true,"submitted":false,"fee":"0.00000010"})
                     }
@@ -483,6 +487,70 @@ async fn a_payout_round_only_retries_the_correlated_public_coin_index_error() {
         task.abort();
         let _ = task.await;
     }
+}
+
+#[tokio::test]
+async fn a_fragmented_round_rotates_partial_payments_to_other_miners() {
+    let (backend, base, task) = serving().await;
+    backend.state.lock().unwrap().largest_output = "1.00000000";
+    let path = test_support::temp_path("payout-round-order").with_extension("sqlite");
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.batches = 3;
+    payouts.settings.fee_payer = FeePayer::Miners;
+    let balances = [(1, 500_000_000), (2, 90_000_000), (3, 80_000_000)];
+    for (miner, ..) in balances {
+        payouts.writer.send(Op::Miner {
+            id: miner,
+            address: test_support::address((miner + 1) as u8),
+            at: 1,
+        });
+    }
+    payouts.writer.flush().await;
+    let connection = db::connect(&path, false).unwrap();
+    for (miner, amount) in balances {
+        connection
+            .execute(
+                "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(?1,?2,0,0,?2)",
+                (miner, amount),
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    payouts.round().await.unwrap();
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(backend.state.lock().unwrap().sends.len(), 3);
+    let paid: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.status, PayoutStatus::Sent);
+            assert_eq!(row.items.len(), 1);
+            (row.items[0].0, row.items[0].2)
+        })
+        .collect();
+    let [large, second, third] = [1, 2, 3];
+    assert_eq!(
+        paid,
+        [
+            (large, 100_000_000),
+            (second, 90_000_000),
+            (third, 80_000_000)
+        ]
+    );
+    let balance = payouts
+        .reader
+        .read(|connection| read::balance(connection, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        (balance.unpaid, balance.pending),
+        (400_000_000, 100_000_000)
+    );
+    drop(payouts);
+    writer.join().unwrap();
+    task.abort();
+    let _ = task.await;
 }
 
 #[tokio::test]
