@@ -205,28 +205,22 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
                             continue;
                         }
                     };
-                    let (status, reason) = match answer {
-                        Submission::Accepted | Submission::Known => {
-                            hub.tally.accepted(block.height);
-                            (BlockStatus::Pending, None)
-                        }
-                        Submission::Stale(reason) => {
-                            tracing::debug!("found block awaits authoritative lookup: {reason}");
-                            continue;
-                        }
+                    match answer {
+                        Submission::Accepted => hub.tally.accepted(block.height),
+                        Submission::Known => {}
                         // A rejection can follow an earlier acceptance. Keep the intent until lookup resolves it.
-                        Submission::Rejected(reason) => {
+                        Submission::Stale(reason) | Submission::Rejected(reason) => {
                             tracing::debug!("found block awaits authoritative lookup: {reason}");
                             continue;
                         }
-                    };
+                    }
                     if let Err(error) = hub
                         .writer
                         .call(|done| Op::BlockOutcome {
                             id: block.id,
                             retry_height: hub.registration_height().saturating_add(1),
-                            status,
-                            reason,
+                            status: BlockStatus::Pending,
+                            reason: None,
                             at: now_millis(),
                             done,
                         })

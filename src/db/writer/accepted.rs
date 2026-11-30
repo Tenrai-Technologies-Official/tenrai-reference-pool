@@ -190,8 +190,9 @@ pub(super) fn progress(
         rows.len() <= 256,
         "block progress batch exceeds admission bound"
     );
-    let mut update = transaction
-        .prepare_cached("UPDATE blocks SET progress=MAX(progress,?2) WHERE hash=?1 AND status<2")?;
+    let mut update = transaction.prepare_cached(
+        "UPDATE blocks SET progress=?2 WHERE hash=?1 AND status<2 AND progress<?2",
+    )?;
     for (hash, stage) in rows {
         let code = match stage {
             crate::blocks::Stage::Registered => 1,
@@ -215,8 +216,17 @@ pub(super) fn outcome(
 ) -> Result<()> {
     let done_at =
         matches!(status, BlockStatus::Expired | BlockStatus::Rejected).then(|| int(at.into()));
-    let changed=transaction.execute("UPDATE blocks SET status=?2,reason=COALESCE(?3,reason),done_at=COALESCE(?4,done_at) WHERE id=?1 AND status<2",
-                params![id,status.code(),reason,done_at])?;
+    let changed = transaction.execute(
+        "UPDATE blocks SET status=?2,reason=COALESCE(?3,reason),done_at=COALESCE(?4,done_at)
+         WHERE id=?1 AND status<2 AND (NOT ?5 OR progress=0)",
+        params![
+            id,
+            status.code(),
+            reason,
+            done_at,
+            status == BlockStatus::Pending
+        ],
+    )?;
     if changed == 1 {
         if matches!(
             status,

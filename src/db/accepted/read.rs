@@ -116,7 +116,8 @@ pub(super) fn payload_partition_at(
     let mut query=connection.prepare(
         "SELECT p.block_id,p.header,p.body_hex FROM found_payload p JOIN blocks b ON b.id=p.block_id
          WHERE b.status<2 AND p.block_id>?1 AND p.block_id % ?3 = ?4
-          AND (?5=0 OR (b.window_end>=?5 AND (p.retry_height<=?5 OR p.retry_at<=?6 OR p.retry_at>?7))) ORDER BY p.block_id LIMIT ?2")?;
+          AND (?5=0 OR (b.progress=0 AND b.window_end>=?5
+           AND (p.retry_height<=?5 OR p.retry_at<=?6 OR p.retry_at>?7))) ORDER BY p.block_id LIMIT ?2")?;
     query
         .query_map(
             params![

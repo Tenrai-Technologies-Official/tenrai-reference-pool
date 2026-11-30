@@ -221,28 +221,74 @@ fn retry_filters_keep_payloads_live_on_a_halted_head_and_across_clock_rollback()
 }
 
 #[tokio::test]
-async fn a_mempool_ack_retains_recovery_payload_until_one_atomic_reward_credit() {
+async fn registered_work_skips_submissions_and_retains_payload_until_reward_credit() {
     let path = temp_path("accepted-settlement").with_extension("sqlite");
     let (writer, reader, thread) = db::open(&path).unwrap();
     let mut work = request(1, Mode::Pplns, "owner");
     found(&mut work);
     let receipt = writer.accept(work).await.unwrap();
     let block = receipt.block.unwrap();
-    writer
-        .call(|done| Op::BlockOutcome {
+    let pending = |retry_height, at| {
+        move |done| Op::BlockOutcome {
             id: block.id,
-            retry_height: 11,
+            retry_height,
             status: db::BlockStatus::Pending,
             reason: None,
-            at: 1000,
+            at,
+            done,
+        }
+    };
+    assert_eq!(
+        reader
+            .read(|c| read::payload_partition_at(c, 0, 0, 1, 10, 1000))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(writer.call(pending(11, 1000)).await.unwrap());
+    writer.shutdown().await.unwrap();
+    drop(reader);
+    drop(writer);
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    let (writer, reader, thread) = db::open(&path).unwrap();
+    assert_eq!(
+        reader
+            .read(|c| read::payload_partition_at(c, 0, 0, 1, 11, 1001))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(writer.call(pending(12, 1001)).await.unwrap());
+    writer
+        .call(|done| Op::BlockProgress {
+            rows: vec![(block.hash, crate::blocks::Stage::Registered)],
             done,
         })
         .await
         .unwrap();
-    assert_eq!(
-        reader.read(|c| read::payloads(c, 0)).await.unwrap().len(),
-        1
+    assert!(!writer.call(pending(13, 1002)).await.unwrap());
+    assert!(
+        reader
+            .read(|c| read::payload_partition_at(c, 0, 0, 1, 12, 6001))
+            .await
+            .unwrap()
+            .is_empty()
     );
+    let retry: (u64, u64) = reader
+        .read(move |c| {
+            c.query_row(
+                "SELECT retry_height,retry_at FROM found_payload WHERE block_id=?1",
+                [block.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry, (12, 6001));
     writer
         .call(|done| Op::BlockProgress {
             rows: vec![
@@ -253,6 +299,25 @@ async fn a_mempool_ack_retains_recovery_payload_until_one_atomic_reward_credit()
         })
         .await
         .unwrap();
+    writer.shutdown().await.unwrap();
+    drop(reader);
+    drop(writer);
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    let (writer, reader, thread) = db::open(&path).unwrap();
+    assert!(
+        reader
+            .read(|c| read::payload_partition_at(c, 0, 0, 1, 13, 7000))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let retained = reader.read(|c| read::payloads(c, 0)).await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].block, block);
+    assert_eq!(retained[0].header, request(1, Mode::Pplns, "owner").header);
+    assert_eq!(retained[0].body_hex, "00");
     let detail = reader
         .read(move |c| db::read::block(c, block.id))
         .await
