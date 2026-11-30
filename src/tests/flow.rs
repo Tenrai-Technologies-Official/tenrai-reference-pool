@@ -63,6 +63,7 @@ struct Chain {
     /// Templates that may carry transactions get one, as while a wallet compounds.
     leased: bool,
     duplicate_next_template: bool,
+    next_empty_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     submit_busy: bool,
 }
 
@@ -241,13 +242,23 @@ async fn sync(State(node): State<FakeNode>) -> Json<Value> {
 async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> Json<Value> {
     let payout = request["payout"].as_str().unwrap();
     let lock = parse_address(payout, Network::Development).unwrap();
-    let (height, issue, leased) = {
+    let max_transactions = request["max_transactions"].as_u64().unwrap_or(0);
+    let (height, issue, leased, pause) = {
         let mut chain = node.chain.lock().unwrap();
         chain.templates += 1;
         let issue = chain.templates - u64::from(std::mem::take(&mut chain.duplicate_next_template));
-        let leased = chain.leased && request["max_transactions"].as_u64().unwrap_or(0) > 0;
-        (chain.height, issue, leased)
+        let leased = chain.leased && max_transactions > 0;
+        let pause = if max_transactions == 0 {
+            chain.next_empty_template.take()
+        } else {
+            None
+        };
+        (chain.height, issue, leased, pause)
     };
+    if let Some((requested, release)) = pause {
+        let _ = requested.send(());
+        let _ = release.await;
+    }
     let (body, root) = if leased {
         ("0000000001ff", LEASED_ROOT)
     } else {

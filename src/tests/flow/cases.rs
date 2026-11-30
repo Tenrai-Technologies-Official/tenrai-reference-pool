@@ -376,6 +376,107 @@ async fn failed_predecessor_commit_does_not_admit_standby() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_standby_is_offered_during_the_predecessor_write_without_admitting_the_child() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6])).await["result"],
+        true
+    );
+
+    let (requested, request) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    rig.node.chain.lock().unwrap().next_empty_template = Some((requested, paused));
+    client.mine_block(0).await;
+    let active = loop {
+        let row = client.read().await;
+        if row["method"] == "mining.notify" {
+            break row["params"].clone();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (nonce, first_block) = client.block_proof(&active, 0);
+    let line = json!({"id": 4001,"method":"mining.submit","params":["rig",active["job_id"],hex::encode(nonce)]}).to_string() + "\n";
+    client.writer.write_all(line.as_bytes()).await.unwrap();
+    let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
+    let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
+    until("predecessor physically waiting for commit", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        text.lines()
+            .any(|line| line == "tenrai_pool_acceptances_in_flight 1")
+            .then_some(())
+    })
+    .await;
+
+    release.send(()).unwrap();
+    let offered = tokio::time::timeout(Duration::from_secs(2), client.read())
+        .await
+        .expect("deliver standby while the writer is locked");
+    assert_eq!(offered["method"], "mining.standby");
+    assert_eq!(offered["params"]["replaces"], active["job_id"]);
+    let child = offered["params"]["job"].clone();
+    let (nonce, second_block) = client.block_proof(&child, 0);
+    let line = json!({"id":4002,"method":"mining.submit","params":["rig",child["job_id"],hex::encode(nonce)]}).to_string() + "\n";
+    client.writer.write_all(line.as_bytes()).await.unwrap();
+    let early_reply = tokio::time::timeout(Duration::from_millis(50), async {
+        loop {
+            let row = client.read().await;
+            if row["method"] != "mining.standby" {
+                break row;
+            }
+        }
+    })
+    .await;
+    assert!(
+        early_reply.is_err(),
+        "work cannot be admitted before commit"
+    );
+    assert!(!rig.node.candidates().contains(&first_block));
+    assert!(!rig.node.candidates().contains(&second_block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+
+    let mut predecessor_committed = false;
+    let mut confirmed = false;
+    loop {
+        let row = client.read().await;
+        match row["id"].as_u64() {
+            Some(4001) => {
+                assert_eq!(row["result"], true, "{row}");
+                predecessor_committed = true;
+            }
+            Some(4002) => {
+                assert!(confirmed);
+                assert_eq!(row["result"], true, "{row}");
+                break;
+            }
+            _ if row["method"] == "mining.notify" => {
+                assert!(predecessor_committed);
+                assert_eq!(row["params"], child);
+                confirmed = true;
+            }
+            _ => {}
+        }
+    }
+    let reader = crate::db::connect(&rig.database, true).unwrap();
+    let count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
+    drop(reader);
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

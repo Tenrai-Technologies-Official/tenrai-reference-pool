@@ -63,37 +63,34 @@ where
                         .window_work(template.network_difficulty()),
                     fee_bps: self.hub.config.fees.bps(key.mode),
                 });
-                let delivered = if accepted.block {
+                let refill = self.refill_while_recording(&accepted.job, retargeted);
+                let delivered = if accepted.block && !refill {
                     self.take_delivered_standby(accepted.job.id)
                 } else {
                     None
                 };
-                let prefetched =
-                    accepted.block && delivered.is_none() && self.request_replacement(template.id);
-                let receipt = self
-                    .hub
-                    .record_share(
-                        AcceptedWork {
-                            fingerprint: domain_hash(
-                                b"TRAI_POOL_ACCEPTED_WORK_V1",
-                                &[&accepted.header],
-                            ),
-                            header: accepted.header,
-                            job_id: accepted.job.id,
-                            window_end: template.registration_window_end,
-                            key: key.clone(),
-                            time: now_millis(),
-                            weight: accepted.job.weight,
-                            lookback_millis: u64::try_from(
-                                self.hub.config.pplns.lookback.as_millis(),
-                            )
-                            .unwrap_or(u64::MAX),
-                            source: None,
-                            found,
-                        },
-                        accepted.pending,
-                    )
-                    .await;
+                let prefetched = accepted.block
+                    && !refill
+                    && delivered.is_none()
+                    && self.request_replacement(template.id);
+                let request = AcceptedWork {
+                    fingerprint: domain_hash(b"TRAI_POOL_ACCEPTED_WORK_V1", &[&accepted.header]),
+                    header: accepted.header,
+                    job_id: accepted.job.id,
+                    window_end: template.registration_window_end,
+                    key: key.clone(),
+                    time: now_millis(),
+                    weight: accepted.job.weight,
+                    lookback_millis: u64::try_from(self.hub.config.pplns.lookback.as_millis())
+                        .unwrap_or(u64::MAX),
+                    source: None,
+                    found,
+                };
+                let receipt = if refill {
+                    self.record_with_standby(request, accepted.pending).await?
+                } else {
+                    self.hub.record_share(request, accepted.pending).await
+                };
                 if prefetched && receipt.is_err() {
                     self.cancel_replacement();
                 }
@@ -125,6 +122,11 @@ where
                     if !leased {
                         self.spent_empty = Some(template_id);
                     }
+                    let delivered = if refill {
+                        self.take_delivered_standby(accepted.job.id)
+                    } else {
+                        delivered
+                    };
                     let notice = self.promote_standby(template_id, accepted.job.id, delivered);
                     promoted = notice.is_some();
                     retired = !promoted && self.retire(template_id);

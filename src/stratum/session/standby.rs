@@ -1,7 +1,8 @@
 use super::{
     AsyncRead, AsyncWrite, Hash384, Job, JobNotice, MAX_STANDBY_WINDOW, PendingWork, Result,
-    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Work, target_for,
+    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Work, next_work, target_for,
 };
+use crate::db::accepted::{AcceptanceError, AcceptedReceipt, AcceptedWork, pending::WorkLease};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
@@ -97,6 +98,46 @@ where
         {
             self.standby.pending = Some((answer, TokioInstant::now() + WORK_WAIT));
         }
+    }
+
+    pub(in crate::stratum) fn refill_while_recording(
+        &mut self,
+        job: &Job,
+        retargeted: bool,
+    ) -> bool {
+        if self.standby.window <= 1
+            || retargeted
+            || self.current_job != Some(job.id)
+            || job.work.template.registration_height != self.hub.registration_height()
+        {
+            return false;
+        }
+        self.request_standby();
+        self.standby.pending.is_some()
+    }
+
+    pub(in crate::stratum) async fn record_with_standby(
+        &mut self,
+        request: AcceptedWork,
+        pending: Arc<WorkLease>,
+    ) -> Result<Result<AcceptedReceipt, AcceptanceError>> {
+        let hub = self.hub;
+        let recorded = hub.record_share(request, pending);
+        tokio::pin!(recorded);
+        while self.standby.pending.is_some() {
+            tokio::select! {
+                biased;
+                receipt = &mut recorded => return Ok(receipt),
+                work = next_work(&mut self.standby.pending) => {
+                    if let Err(error) = self.assign_standby(work).await {
+                        // Resolve the writer's physical outcome even if the socket closes.
+                        let _ = recorded.await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(recorded.await)
     }
 
     pub(super) async fn assign_standby(&mut self, work: Result<Arc<Work>, String>) -> Result<()> {
