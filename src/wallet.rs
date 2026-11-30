@@ -18,6 +18,8 @@ use url::Url;
 
 const OUTCOME_UNKNOWN: i64 = -32002;
 const FAILED: i64 = -32000;
+const LEGACY_COIN_INDEX_BEHIND: &str =
+    "public coins are behind a certified spend; refresh from an up-to-date node before planning";
 // Bound daemon replies before parsing JSON.
 const MAX_WALLET_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -43,6 +45,8 @@ pub enum WalletError {
     PreflightDeferred { compound_needed: bool },
     #[error("the wallet daemon is unreachable: {0}")]
     Unreachable(String),
+    #[error("the wallet daemon's public coin index is behind a certified spend")]
+    PublicCoinIndexBehind,
     #[error("the wallet daemon answered {code}: {message}")]
     Rpc { code: i64, message: String },
     #[error("the wallet daemon sent an unreadable answer: {0}")]
@@ -177,15 +181,26 @@ impl Wallet {
             return Err(WalletError::Answer("uncorrelated payout deferral".into()));
         }
         if let Some(error) = answer.get("error").filter(|error| !error.is_null()) {
+            let code = error.get("code").and_then(Value::as_i64);
+            let message = error.get("message").and_then(Value::as_str);
+            if method == "balance"
+                && status.is_success()
+                && answer["jsonrpc"] == "2.0"
+                && answer["id"] == id
+                && answer.get("result").is_none()
+                && (code == Some(-32001)
+                    && message.is_some()
+                    && error["data"]["retryable"] == true
+                    && error["data"]["reason"] == "public_coin_index_behind"
+                    || code == Some(FAILED)
+                        && message == Some(LEGACY_COIN_INDEX_BEHIND)
+                        && error["data"]["reason"].is_null())
+            {
+                return Err(WalletError::PublicCoinIndexBehind);
+            }
             return Err(WalletError::Rpc {
-                code: error.get("code").and_then(Value::as_i64).unwrap_or(FAILED),
-                message: error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .chars()
-                    .take(300)
-                    .collect(),
+                code: code.unwrap_or(FAILED),
+                message: message.unwrap_or_default().chars().take(300).collect(),
             });
         }
         Ok(answer

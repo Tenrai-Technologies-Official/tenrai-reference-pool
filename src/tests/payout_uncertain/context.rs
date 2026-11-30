@@ -34,6 +34,8 @@ struct FixtureState {
     heads: usize,
     sends: Vec<String>,
     requests: Vec<String>,
+    wallet_methods: Vec<String>,
+    balance_faults: VecDeque<(StatusCode, Value)>,
 }
 
 struct Backend {
@@ -58,6 +60,8 @@ fn backend() -> Arc<Backend> {
             heads: 0,
             sends: Vec::new(),
             requests: Vec::new(),
+            wallet_methods: Vec::new(),
+            balance_faults: VecDeque::new(),
         }),
         signing,
         public_key,
@@ -251,28 +255,46 @@ async fn respond(State(backend): State<Arc<Backend>>, request: Request) -> Respo
             )
         } else if path == "/v1/rpc" {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
-            let result = match request["method"].as_str().unwrap() {
-                "status" => json!({"network":"development","chain_id":test_support::CHAIN.to_hex(),
-                    "live":true,"outputs":2,"pending_sends":0,"durable_request_ids":true,"account":0,"request_archive_id":"69".repeat(32)}),
-                "balance" => json!({"balance":"10.00000000","available":"10.00000000","outputs":2}),
-                "outputs" => json!({"outputs":[{"amount":"10.00000000","reserved":false}]}),
-                "quote_send_many" => json!({"unsigned":true,"submitted":false,"fee":"0.00000010"}),
-                "send_many" => {
-                    if request["params"]["dry_run"] != true {
-                        state
-                            .sends
-                            .push(request["params"]["request_id"].as_str().unwrap().into());
-                    }
-                    json!({"transaction":"cd".repeat(48),"fee":"0.00000010","valid_until":400})
+            let method = request["method"].as_str().unwrap();
+            state.wallet_methods.push(method.to_owned());
+            let fault = (method == "balance")
+                .then(|| state.balance_faults.pop_front())
+                .flatten();
+            if let Some((status, mut reply)) = fault {
+                if reply.get("id").is_none() {
+                    reply["id"] = request["id"].clone();
                 }
-                method => panic!("unexpected wallet method {method}"),
-            };
-            (
-                StatusCode::OK,
-                json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                height,
-                false,
-            )
+                (status, reply, height, false)
+            } else {
+                let result = match method {
+                    "status" => {
+                        json!({"network":"development","chain_id":test_support::CHAIN.to_hex(),
+                    "live":true,"outputs":2,"pending_sends":0,"durable_request_ids":true,"account":0,"request_archive_id":"69".repeat(32)})
+                    }
+                    "balance" => {
+                        json!({"balance":"10.00000000","available":"10.00000000","outputs":2})
+                    }
+                    "outputs" => json!({"outputs":[{"amount":"10.00000000","reserved":false}]}),
+                    "quote_send_many" => {
+                        json!({"unsigned":true,"submitted":false,"fee":"0.00000010"})
+                    }
+                    "send_many" => {
+                        if request["params"]["dry_run"] != true {
+                            state
+                                .sends
+                                .push(request["params"]["request_id"].as_str().unwrap().into());
+                        }
+                        json!({"transaction":"cd".repeat(48),"fee":"0.00000010","valid_until":400})
+                    }
+                    method => panic!("unexpected wallet method {method}"),
+                };
+                (
+                    StatusCode::OK,
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                    height,
+                    false,
+                )
+            }
         } else {
             panic!("unexpected fixture request {path}");
         }
@@ -377,6 +399,90 @@ async fn still_reserved(payouts: &Payouts, request_id: &str) {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_payout_round_only_retries_the_correlated_public_coin_index_error() {
+    let modern = json!({"jsonrpc":"2.0","error":{"code":-32001,"message":"coin index is behind",
+        "data":{"retryable":true,"reason":"public_coin_index_behind"}}});
+    let legacy = json!({"jsonrpc":"2.0","error":{"code":-32000,
+        "message":"public coins are behind a certified spend; refresh from an up-to-date node before planning",
+        "data":{"retryable":false}}});
+    let mut wrong_id = modern.clone();
+    wrong_id["id"] = json!(10_000);
+    let mut other_reason = modern.clone();
+    other_reason["error"]["data"]["reason"] = json!("wallet_busy");
+    for (case, replies, balance_calls, sent) in [
+        (
+            "recovered",
+            vec![(StatusCode::OK, legacy), (StatusCode::OK, modern.clone())],
+            3,
+            true,
+        ),
+        ("limit", vec![(StatusCode::OK, modern.clone()); 3], 3, false),
+        ("wrong-id", vec![(StatusCode::OK, wrong_id)], 1, false),
+        (
+            "other-reason",
+            vec![(StatusCode::OK, other_reason)],
+            1,
+            false,
+        ),
+        (
+            "http-failed",
+            vec![(StatusCode::SERVICE_UNAVAILABLE, modern)],
+            1,
+            false,
+        ),
+    ] {
+        let (backend, base, task) = serving().await;
+        backend.state.lock().unwrap().balance_faults = replies.into();
+        let path = test_support::temp_path(case).with_extension("sqlite");
+        let (payouts, writer) = service(&path, base, false).await;
+        payouts.writer.send(Op::Miner {
+            id: 1,
+            address: test_support::address(2),
+            at: 1,
+        });
+        payouts.writer.flush().await;
+        db::connect(&path, false)
+            .unwrap()
+            .execute(
+                "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(1,?1,0,0,?1)",
+                [RESERVED as i64],
+            )
+            .unwrap();
+
+        assert_eq!(payouts.round().await.is_ok(), sent, "{case}");
+        let mut expected = vec!["balance"; balance_calls];
+        if sent {
+            expected.extend(["outputs", "quote_send_many", "status", "send_many"]);
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().wallet_methods,
+            expected,
+            "{case}"
+        );
+        let open = payouts.reader.read(read::open_payouts).await.unwrap();
+        assert_eq!(open.len(), usize::from(sent), "{case}");
+        let balance = payouts
+            .reader
+            .read(|connection| read::balance(connection, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (balance.unpaid, balance.pending, balance.paid),
+            if sent {
+                (0, RESERVED, 0)
+            } else {
+                (RESERVED, 0, 0)
+            },
+            "{case}"
+        );
+        drop(payouts);
+        writer.join().unwrap();
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 #[tokio::test]

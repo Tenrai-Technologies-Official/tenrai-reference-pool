@@ -12,11 +12,11 @@ use anyhow::{Context, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::watch,
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, sleep},
 };
 
 /// Finalized cuts after expiry before reporting an unresolved payout.
@@ -285,11 +285,9 @@ impl Payouts {
             }
             let batch = &payable[..payable.len().min(size)];
             let available = self
-                .wallet
-                .balance()
+                .available_before_payout()
                 .await
-                .context("cannot read the pool wallet")?
-                .available;
+                .context("cannot read the pool wallet")?;
             let coverable = self
                 .wallet
                 .largest_outputs(inputs)
@@ -350,6 +348,17 @@ impl Payouts {
             }
         }
         Ok(())
+    }
+
+    async fn available_before_payout(&self) -> Result<u64, WalletError> {
+        let delay = Duration::from_millis(2_500);
+        for _ in 0..2 {
+            match self.wallet.balance().await {
+                Err(WalletError::PublicCoinIndexBehind) => sleep(delay).await,
+                result => return result.map(|balance| balance.available),
+            }
+        }
+        Ok(self.wallet.balance().await?.available)
     }
 
     /// Quote the fee before the daemon signs.
