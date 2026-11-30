@@ -114,18 +114,24 @@ where
                     miner.ids = Some((receipt.miner, receipt.worker));
                 }
                 let mut retired = false;
-                if accepted.block {
+                let notice = if accepted.block {
                     let (template_id, leased) = (template.id, template.transactions > 0);
                     if !leased {
                         self.spent_empty = Some(template_id);
                     }
-                    promoted = self.promote_standby(template_id, accepted.job.id);
+                    let notice = self.promote_standby(template_id, accepted.job.id);
+                    promoted = notice.is_some();
                     retired = !promoted && self.retire(template_id);
-                }
+                    notice
+                } else {
+                    None
+                };
                 self.hub.stats.protocol_share(self.protocol, None);
                 self.send(ServerMessage::reply(id, Value::Bool(true)))
                     .await?;
-                if retired {
+                if let Some(notice) = notice {
+                    self.send(ServerMessage::Notify(notice)).await?;
+                } else if retired {
                     self.fill().await?;
                 }
             }

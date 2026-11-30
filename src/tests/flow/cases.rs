@@ -312,20 +312,22 @@ async fn standby_requires_the_predecessor_and_both_acknowledgements_are_durable(
     assert!(!rig.node.candidates().contains(&second_block));
     lock.execute_batch("COMMIT").unwrap();
     drop(lock);
+    let mut confirmed = false;
     for id in [6001, 6002] {
         loop {
             let answer = client.read().await;
-            assert_ne!(
-                answer["method"], "mining.notify",
-                "promotion must not restart the same job"
-            );
-            if !answer["id"].is_null() {
+            if answer["method"] == "mining.notify" {
+                assert_eq!(id, 6002);
+                assert_eq!(answer["params"], standby);
+                confirmed = true;
+            } else if !answer["id"].is_null() {
                 assert_eq!(answer["id"], id);
                 assert_eq!(answer["result"], true, "{answer}");
                 break;
             }
         }
     }
+    assert!(confirmed);
     assert_eq!(client.call("mining.submit", second).await["result"], true);
     let (another, _) = client.block_proof(&standby, 10_000);
     let refused = client
@@ -479,17 +481,22 @@ async fn websocket_standby_accepts_two_distinct_blocks_in_order() {
         )
         .await;
     }
+    let mut confirmed = false;
     for id in [5, 6] {
         loop {
             let row = next().await;
-            assert_ne!(row["method"], "mining.notify");
-            if !row["id"].is_null() {
+            if row["method"] == "mining.notify" {
+                assert_eq!(id, 6);
+                assert_eq!(row["params"], standby);
+                confirmed = true;
+            } else if !row["id"].is_null() {
                 assert_eq!(row["id"], id);
                 assert_eq!(row["result"], true, "{row}");
                 break;
             }
         }
     }
+    assert!(confirmed);
     let read = crate::db::connect(&rig.database, true).unwrap();
     let blocks: i64 = read
         .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))

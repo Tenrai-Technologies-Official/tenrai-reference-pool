@@ -1,5 +1,5 @@
 use super::{
-    AsyncRead, AsyncWrite, Hash384, Job, PendingWork, Result, ServerMessage, Session,
+    AsyncRead, AsyncWrite, Hash384, Job, JobNotice, PendingWork, Result, ServerMessage, Session,
     TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Work,
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -11,7 +11,7 @@ pub(super) struct Standby {
     pub(super) enabled: bool,
     armed: bool,
     pub(super) pending: Option<PendingWork>,
-    pub(super) ready: Option<(Hash384, Job)>,
+    pub(super) ready: Option<(Hash384, Job, JobNotice)>,
     anchor: Option<Hash384>,
     pub(super) issued: BTreeSet<Hash384>,
 }
@@ -77,7 +77,7 @@ where
         }
         let (job, notice) = self.make_job(&work, share_target);
         self.standby.track(&work);
-        self.standby.ready = Some((replaces, job));
+        self.standby.ready = Some((replaces, job, notice.clone()));
         self.send(ServerMessage::Standby {
             replaces: replaces.to_hex(),
             job: notice,
@@ -102,34 +102,29 @@ where
         &mut self,
         template: Hash384,
         block_job: Hash384,
-    ) -> bool {
+    ) -> Option<JobNotice> {
         if !self.standby.enabled {
-            return false;
+            return None;
         }
         self.standby.armed = true;
-        let Some(active) = self
+        let active = self
             .work
             .as_ref()
-            .filter(|work| work.template.id == template)
-        else {
-            return false;
-        };
+            .filter(|work| work.template.id == template)?;
         self.standby.track(active);
-        let Some((replaces, job)) = self.standby.ready.take() else {
-            return false;
-        };
+        let (replaces, job, notice) = self.standby.ready.take()?;
         if replaces != block_job
             || Some(replaces) != self.current_job
             || !self.standby_usable(&job.work)
         {
-            return false;
+            return None;
         }
         self.jobs.retire_template(template);
         self.work_since = job.work.fetched;
         self.work = Some(Arc::clone(&job.work));
         self.activate(job);
         self.request_standby();
-        true
+        Some(notice)
     }
 
     pub(in crate::stratum) async fn reissue_after_standby_failure(
@@ -140,7 +135,7 @@ where
             .standby
             .ready
             .as_ref()
-            .is_some_and(|(replaces, _)| *replaces == job_id)
+            .is_some_and(|(replaces, _, _)| *replaces == job_id)
         {
             self.reissue().await?;
         }
