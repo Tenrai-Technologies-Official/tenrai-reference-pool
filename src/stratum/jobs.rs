@@ -51,6 +51,10 @@ impl JobBook {
         self.jobs.contains_key(&id)
     }
 
+    pub(super) fn share_target(&self, id: Hash384) -> Option<[u8; 32]> {
+        self.jobs.get(&id).map(|job| job.share_target)
+    }
+
     /// Reserves one share before its TenQ check; the same nonce on the same job counts once.
     pub fn claim(
         &mut self,

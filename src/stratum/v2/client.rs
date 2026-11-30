@@ -79,7 +79,7 @@ impl Encoder<ClientMessage> for ClientCodec {
                     nonce: unhex(&nonce, "nonce")?,
                 }
             }
-            ClientMessage::Unknown { .. } => return Ok(()),
+            ClientMessage::EnableStandby { .. } | ClientMessage::Unknown { .. } => return Ok(()),
         };
         message.encode(dst)
     }

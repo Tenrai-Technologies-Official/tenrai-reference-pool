@@ -182,6 +182,7 @@ impl ServerCodec {
                 channel_id,
                 share_target: unhex(&target, "share target")?,
             },
+            ServerMessage::Standby { .. } => return Err(CodecError::Malformed("standby on V2")),
         }))
     }
 }

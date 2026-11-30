@@ -61,6 +61,9 @@ pub enum ClientMessage {
         login: String,
         password: String,
     },
+    EnableStandby {
+        id: Value,
+    },
     Submit {
         id: Value,
         job_id: String,
@@ -79,6 +82,10 @@ pub enum ServerMessage {
         outcome: Result<Value, (i64, String)>,
     },
     Notify(JobNotice),
+    Standby {
+        replaces: String,
+        job: JobNotice,
+    },
     SetTarget(String),
 }
 
@@ -193,6 +200,16 @@ impl ClientMessage {
                 login: text(0).ok_or(ProtocolError::Shape("authorize login"))?,
                 password: text(1).unwrap_or_default(),
             },
+            "mining.enable_standby" => {
+                if value
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .is_none_or(|params| !params.is_empty())
+                {
+                    return Err(ProtocolError::Shape("standby parameters"));
+                }
+                Self::EnableStandby { id }
+            }
             "mining.submit" => Self::Submit {
                 id,
                 job_id: text(1).ok_or(ProtocolError::Shape("submit job id"))?,
@@ -230,6 +247,7 @@ impl ServerMessage {
                 }
             },
             Self::Notify(job) => json!({"id": null, "method": "mining.notify", "params": job}),
+            Self::Standby { replaces, job } => json!({"id": null, "method": "mining.standby", "params": {"replaces": replaces, "job": job}}),
             Self::SetTarget(target) => {
                 json!({"id": null, "method": "mining.set_target", "params": [target]})
             }

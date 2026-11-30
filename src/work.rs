@@ -46,11 +46,25 @@ type Reply = oneshot::Sender<Result<Arc<Work>, String>>;
 struct Request {
     reply: Reply,
     excluded: [Option<Hash384>; 2],
+    issued: BTreeSet<Hash384>,
+    standby: Option<StandbyRequest>,
+}
+
+struct StandbyRequest {
+    work_ref: Hash384,
+    height: u64,
+    after: Instant,
 }
 
 impl Request {
-    fn accepts(&self, id: Hash384) -> bool {
-        !self.excluded.contains(&Some(id))
+    fn accepts(&self, work: &Work) -> bool {
+        !self.excluded.contains(&Some(work.template.id))
+            && !self.issued.contains(&work.template.id)
+            && self.standby.as_ref().is_none_or(|request| {
+                work.template.transactions == 0
+                    && work.template.work_ref == request.work_ref
+                    && work.fetched > request.after
+            })
     }
 }
 
@@ -126,11 +140,52 @@ impl WorkSource {
         &self,
         excluded: [Option<Hash384>; 2],
     ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
+        self.request_fresh(excluded, BTreeSet::new())
+    }
+
+    pub(crate) fn request_fresh(
+        &self,
+        excluded: [Option<Hash384>; 2],
+        issued: BTreeSet<Hash384>,
+    ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
+        self.queue(excluded, issued, None)
+    }
+
+    pub(crate) fn request_standby(
+        &self,
+        current: &Work,
+        spent: Option<Hash384>,
+        issued: BTreeSet<Hash384>,
+    ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
+        self.queue(
+            [spent, Some(current.template.id)],
+            issued,
+            Some(StandbyRequest {
+                work_ref: current.template.work_ref,
+                height: current.template.height(),
+                after: current.fetched,
+            }),
+        )
+    }
+
+    fn queue(
+        &self,
+        excluded: [Option<Hash384>; 2],
+        issued: BTreeSet<Hash384>,
+        standby: Option<StandbyRequest>,
+    ) -> Option<oneshot::Receiver<Result<Arc<Work>, String>>> {
         if self.control.closed() {
             return None;
         }
         let (reply, answer) = oneshot::channel();
-        self.requests.try_send(Request { reply, excluded }).ok()?;
+        self.requests
+            .try_send(Request {
+                reply,
+                excluded,
+                issued,
+                standby,
+            })
+            .ok()?;
         Some(answer)
     }
 }
@@ -194,7 +249,7 @@ impl Source {
             Some((work, at))
                 if *at == height
                     && work.fetched.elapsed() < TEMPLATE_LEASE
-                    && request.accepts(work.template.id) =>
+                    && request.accepts(work) =>
             {
                 let _ = request.reply.send(Ok(Arc::clone(work)));
             }
@@ -206,12 +261,19 @@ impl Source {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        self.pending.retain(|request| !request.reply.is_closed());
+        let height = *self.heights.borrow();
+        self.pending.retain(|request| {
+            !request.reply.is_closed()
+                && request
+                    .standby
+                    .as_ref()
+                    .is_none_or(|standby| standby.height >= height)
+        });
         if self.pending.is_empty() {
             return;
         }
-        let height = *self.heights.borrow();
-        match self.fetch(MAX_TRANSACTIONS).await {
+        let active = self.pending.iter().any(|request| request.standby.is_none());
+        match self.fetch(if active { MAX_TRANSACTIONS } else { 0 }).await {
             Ok(work) => {
                 self.retry_at = None;
                 if let Some(failed) = self.outage.recovered() {
@@ -231,7 +293,7 @@ impl Source {
                         if request.reply.is_closed() {
                             continue;
                         }
-                        if request.accepts(work.template.id) {
+                        if request.accepts(&work) {
                             let _ = request.reply.send(Ok(Arc::clone(&work)));
                         } else {
                             self.pending.push_back(request);
@@ -239,9 +301,11 @@ impl Source {
                     }
                     self.keep_filler(&work);
                     self.shared = Some((work, height));
-                } else if let Some(index) = self.pending.iter().position(|request| {
-                    !request.reply.is_closed() && request.accepts(work.template.id)
-                }) && let Some(request) = self.pending.remove(index)
+                } else if let Some(index) = self
+                    .pending
+                    .iter()
+                    .position(|request| !request.reply.is_closed() && request.accepts(&work))
+                    && let Some(request) = self.pending.remove(index)
                 {
                     let _ = request.reply.send(Ok(work));
                 }

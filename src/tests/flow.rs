@@ -542,10 +542,11 @@ impl Client {
     }
 
     fn nonce(&self, counter: u64) -> [u8; 32] {
-        let mut nonce = [0_u8; 32];
-        nonce[..8].copy_from_slice(&counter.to_le_bytes());
-        nonce[32 - self.prefix.len()..].copy_from_slice(&self.prefix);
-        nonce
+        nonce_for(&self.prefix, counter)
+    }
+
+    fn block_proof(&self, job: &Value, start: u64) -> ([u8; 32], Hash384) {
+        block_proof(job, &self.prefix, start)
     }
 
     /// Submits shares of the current job until one is a block; returns the block's ID.
@@ -584,6 +585,33 @@ impl Client {
         }
         unreachable!()
     }
+}
+
+fn nonce_for(prefix: &[u8], counter: u64) -> [u8; 32] {
+    let mut nonce = [0_u8; 32];
+    nonce[..8].copy_from_slice(&counter.to_le_bytes());
+    nonce[32 - prefix.len()..].copy_from_slice(prefix);
+    nonce
+}
+
+fn block_proof(job: &Value, prefix: &[u8], start: u64) -> ([u8; 32], Hash384) {
+    let mut header: [u8; HEADER_BYTES] = hex::decode(job["header"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let target: [u8; 32] = hex::decode(job["target"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let hasher = hasher();
+    let nonce = (start..)
+        .map(|counter| nonce_for(prefix, counter))
+        .find(|nonce| {
+            header[248..280].copy_from_slice(nonce);
+            meets(&hasher.evaluate(&preimage(&header)).unwrap(), &target)
+        })
+        .unwrap();
+    (nonce, block_id(&header))
 }
 
 struct Rig {

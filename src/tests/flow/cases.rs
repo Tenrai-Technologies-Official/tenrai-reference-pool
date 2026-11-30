@@ -1,4 +1,5 @@
 use super::*;
+use crate::stratum::protocol::RejectReason;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shares_blocks_credits_and_payouts_flow_end_to_end() {
@@ -221,23 +222,7 @@ async fn the_next_empty_template_is_fetched_while_the_block_receipt_is_pending()
 
     let previous = client.job.as_ref().unwrap();
     let previous_id = previous["job_id"].clone();
-    let mut header: [u8; HEADER_BYTES] = hex::decode(previous["header"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let target: [u8; 32] = hex::decode(previous["target"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let hasher = hasher();
-    let nonce = (0..)
-        .map(|counter| client.nonce(counter))
-        .find(|nonce| {
-            header[248..280].copy_from_slice(nonce);
-            meets(&hasher.evaluate(&preimage(&header)).unwrap(), &target)
-        })
-        .unwrap();
-    let block = block_id(&header);
+    let (nonce, block) = client.block_proof(previous, 0);
 
     let lock = crate::db::connect(&rig.database, false).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -261,12 +246,255 @@ async fn the_next_empty_template_is_fetched_while_the_block_receipt_is_pending()
 
     let next = loop {
         let message = client.read().await;
+        assert_ne!(message["method"], "mining.standby");
         if message["method"] == "mining.notify" {
             break message["params"].clone();
         }
     };
     assert_ne!(next["job_id"], previous_id);
     assert_eq!(next["single_block"], true);
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+async fn opted_in_pair(rig: &Rig) -> (Client, Value, Value) {
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    let subscribed = client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(subscribed["standby_v1"], true);
+    assert_eq!(
+        client.call("mining.enable_standby", json!([])).await["result"],
+        true
+    );
+    client.mine_block(0).await;
+    loop {
+        let notice = client.read().await;
+        if notice["method"] == "mining.standby" {
+            let active = client.job.clone().unwrap();
+            let standby = notice["params"]["job"].clone();
+            assert_eq!(notice["params"]["replaces"], active["job_id"]);
+            assert_ne!(standby["job_id"], active["job_id"]);
+            assert_ne!(standby["header"], active["header"]);
+            assert_eq!(
+                standby["registration_height"],
+                active["registration_height"]
+            );
+            assert_eq!(standby["share_target"], active["share_target"]);
+            assert_eq!(standby["single_block"], true);
+            return (client, active, standby);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standby_requires_the_predecessor_and_both_acknowledgements_are_durable() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (mut client, active, standby) = opted_in_pair(&rig).await;
+    let (first, first_block) = client.block_proof(&active, 0);
+    let (second, second_block) = client.block_proof(&standby, 0);
+    let first = json!(["rig", active["job_id"], hex::encode(first)]);
+    let second = json!(["rig", standby["job_id"], hex::encode(second)]);
+    let prior = client.call("mining.submit", second.clone()).await;
+    assert_eq!(prior["error"][0], RejectReason::StaleJob.code());
+
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for (id, params) in [(6001, first), (6002, second.clone())] {
+        let line = json!({"id": id, "method":"mining.submit", "params":params}).to_string() + "\n";
+        client.writer.write_all(line.as_bytes()).await.unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
+            .await
+            .is_err()
+    );
+    assert!(!rig.node.candidates().contains(&first_block));
+    assert!(!rig.node.candidates().contains(&second_block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    for id in [6001, 6002] {
+        loop {
+            let answer = client.read().await;
+            assert_ne!(
+                answer["method"], "mining.notify",
+                "promotion must not restart the same job"
+            );
+            if !answer["id"].is_null() {
+                assert_eq!(answer["id"], id);
+                assert_eq!(answer["result"], true, "{answer}");
+                break;
+            }
+        }
+    }
+    assert_eq!(client.call("mining.submit", second).await["result"], true);
+    let (another, _) = client.block_proof(&standby, 10_000);
+    let refused = client
+        .call(
+            "mining.submit",
+            json!(["rig", standby["job_id"], hex::encode(another)]),
+        )
+        .await;
+    assert_eq!(refused["error"][0], RejectReason::StaleJob.code());
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let blocks: i64 = read
+        .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blocks, 3);
+    drop(read);
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_predecessor_commit_does_not_admit_standby() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (mut client, active, standby) = opted_in_pair(&rig).await;
+    let (first, first_block) = client.block_proof(&active, 0);
+    let (second, second_block) = client.block_proof(&standby, 0);
+    let connection = crate::db::connect(&rig.database, false).unwrap();
+    connection.execute_batch("CREATE TRIGGER test_failed_receipt BEFORE INSERT ON accepted_work BEGIN SELECT RAISE(ABORT, 'controlled predecessor commit failure'); END").unwrap();
+    drop(connection);
+    let lines = [(6001, active, first), (6002, standby, second)]
+        .map(|(id, job, nonce)| json!({"id": id, "method":"mining.submit", "params":["rig", job["job_id"], hex::encode(nonce)]}).to_string() + "\n")
+        .concat();
+    client.writer.write_all(lines.as_bytes()).await.unwrap();
+    let line = tokio::time::timeout(WAIT, client.lines.next_line())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        line.is_none(),
+        "no acknowledgement or promotion on unknown durable outcome: {line:?}"
+    );
+    assert!(!rig.node.candidates().contains(&first_block));
+    assert!(!rig.node.candidates().contains(&second_block));
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_standby_accepts_two_distinct_blocks_in_order() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest, http::header::ORIGIN},
+    };
+
+    let mut rig = rig().await;
+    let origin = "https://miner.example";
+    rig.config.web_origins = crate::stratum::WebOrigins::parse(&[origin.into()]).unwrap();
+    let listener = &mut rig.config.listeners[0];
+    listener.web = true;
+    let url = format!("ws://{}/", listener.address);
+    let (stop, pool) = start(&rig.config);
+    let stream = until("the mining WebSocket", async || {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(ORIGIN, origin.parse().unwrap());
+        connect_async(request).await.ok().map(|(stream, _)| stream)
+    })
+    .await;
+    let (mut write, mut read) = stream.split();
+    let mut send = async |id, method, params| {
+        let row = json!({"id": id, "method": method, "params": params});
+        write
+            .send(Message::Text(row.to_string().into()))
+            .await
+            .unwrap();
+    };
+    let mut next = async || -> Value {
+        let frame = tokio::time::timeout(WAIT, read.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    };
+
+    send(
+        1,
+        "mining.subscribe",
+        json!([
+            "flow-web/1",
+            "flow",
+            crate::pow::tenq::ALGORITHM_ID,
+            crate::pow::tenq::SPEC_REVISION
+        ]),
+    )
+    .await;
+    let subscribed = next().await;
+    assert_eq!(subscribed["id"], 1);
+    assert_eq!(subscribed["result"]["standby_v1"], true);
+    let prefix = hex::decode(subscribed["result"]["nonce_prefix"].as_str().unwrap()).unwrap();
+    send(
+        2,
+        "mining.authorize",
+        json!([format!("{}.rig", address(8)), "x"]),
+    )
+    .await;
+    send(3, "mining.enable_standby", json!([])).await;
+
+    let mut active = None;
+    let mut enabled = false;
+    while active.is_none() || !enabled {
+        let row = next().await;
+        if row["method"] == "mining.notify" {
+            active = Some(row["params"].clone());
+        } else if row["id"] == 2 || row["id"] == 3 {
+            assert_eq!(row["result"], true, "{row}");
+            enabled |= row["id"] == 3;
+        }
+    }
+    let mut active = active.unwrap();
+    let (warmup, _) = block_proof(&active, &prefix, 0);
+    send(
+        4,
+        "mining.submit",
+        json!(["rig", active["job_id"], hex::encode(warmup)]),
+    )
+    .await;
+    let standby = loop {
+        let row = next().await;
+        if row["id"] == 4 {
+            assert_eq!(row["result"], true, "{row}");
+        } else if row["method"] == "mining.notify" {
+            active = row["params"].clone();
+        } else if row["method"] == "mining.standby" {
+            assert_eq!(row["params"]["replaces"], active["job_id"]);
+            break row["params"]["job"].clone();
+        }
+    };
+    assert_ne!(active["job_id"], standby["job_id"]);
+    assert_eq!(standby["single_block"], true);
+    let (first, first_block) = block_proof(&active, &prefix, 0);
+    let (second, second_block) = block_proof(&standby, &prefix, 0);
+    assert_ne!(first_block, second_block);
+    for (id, job, nonce) in [(5, &active, first), (6, &standby, second)] {
+        send(
+            id,
+            "mining.submit",
+            json!(["rig", job["job_id"], hex::encode(nonce)]),
+        )
+        .await;
+    }
+    for id in [5, 6] {
+        loop {
+            let row = next().await;
+            assert_ne!(row["method"], "mining.notify");
+            if !row["id"].is_null() {
+                assert_eq!(row["id"], id);
+                assert_eq!(row["result"], true, "{row}");
+                break;
+            }
+        }
+    }
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let blocks: i64 = read
+        .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blocks, 3);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
 }

@@ -31,6 +31,9 @@ use tokio::{
     time::{Instant as TokioInstant, MissedTickBehavior, interval, sleep_until, timeout},
 };
 
+mod standby;
+use standby::Standby;
+
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -59,6 +62,7 @@ pub(super) struct Session<'a, S> {
     work_since: Instant,
     current_job: Option<Hash384>,
     pending_work: Option<PendingWork>,
+    standby: Standby,
     /// A session can submit one block per empty template.
     pub(super) spent_empty: Option<Hash384>,
     pub(super) vardiff: Vardiff,
@@ -130,6 +134,7 @@ where
             work_since: now,
             current_job: None,
             pending_work: None,
+            standby: Standby::default(),
             spent_empty: None,
             vardiff: Vardiff::new(vardiff.clone(), now),
             shares: TokenBucket::per_minute(shares_per_minute, SESSION_SHARE_BURST)
@@ -165,6 +170,7 @@ where
                     None => break,
                 },
                 work = next_work(&mut self.pending_work) => self.assign(work).await,
+                work = next_work(&mut self.standby.pending) => self.assign_standby(work).await,
                 _ = tick.tick() => {
                     // Drain queued lines after a delayed timer tick.
                     let now = Instant::now();
@@ -217,6 +223,16 @@ where
                 login,
                 password,
             } => self.authorize(id, &login, &password).await,
+            ClientMessage::EnableStandby { id }
+                if self.ready() && matches!(&self.wire, Wire::V1(_) | Wire::Web(_)) =>
+            {
+                self.standby.enabled = true;
+                self.send(ServerMessage::reply(id, Value::Bool(true))).await
+            }
+            ClientMessage::EnableStandby { id } => {
+                self.send(ServerMessage::reject(id, RejectReason::Unsupported))
+                    .await
+            }
             ClientMessage::Submit { id, job_id, nonce } if self.ready() => {
                 self.submit(id, &job_id, &nonce).await
             }
@@ -270,8 +286,11 @@ where
             spec_revision: crate::pow::tenq::SPEC_REVISION,
             chain_id: self.hub.chain_id.to_hex(),
         };
-        self.send(ServerMessage::reply(id, serde_json::to_value(result)?))
-            .await?;
+        let mut result = serde_json::to_value(result)?;
+        if matches!(&self.wire, Wire::V1(_) | Wire::Web(_)) {
+            result["standby_v1"] = Value::Bool(true);
+        }
+        self.send(ServerMessage::reply(id, result)).await?;
         self.request_work();
         Ok(())
     }
@@ -364,6 +383,7 @@ where
 
     pub(super) fn request_replacement(&mut self, template: Hash384) -> bool {
         self.pending_work.is_none()
+            && self.standby.ready.is_none()
             && self
                 .work
                 .as_ref()
@@ -376,7 +396,12 @@ where
     }
 
     fn queue_work(&mut self, current: Option<Hash384>) -> bool {
-        if let Some(answer) = self.hub.work.request_excluding([self.spent_empty, current]) {
+        self.standby.pending = None;
+        if let Some(answer) = self
+            .hub
+            .work
+            .request_fresh([self.spent_empty, current], self.standby.issued.clone())
+        {
             self.pending_work = Some((answer, TokioInstant::now() + WORK_WAIT));
             return true;
         }
@@ -392,23 +417,27 @@ where
                 return Ok(());
             }
         };
-        if self.spent_empty == Some(work.template.id)
-            || (work.template.transactions > 0 && work.fetched.elapsed() >= TEMPLATE_LEASE)
-        {
-            self.request_work();
-            return Ok(());
-        }
         if self
             .work
             .as_ref()
             .is_some_and(|current| current.template.id == work.template.id)
         {
             self.work_since = Instant::now();
+            self.request_standby();
+            return Ok(());
+        }
+        if self.spent_empty == Some(work.template.id)
+            || self.standby.issued.contains(&work.template.id)
+            || (work.template.transactions > 0 && work.fetched.elapsed() >= TEMPLATE_LEASE)
+        {
+            self.request_work();
+            self.request_standby();
             return Ok(());
         }
         self.issue(&work).await?;
         self.work_since = work.fetched;
         self.work = Some(work);
+        self.request_standby();
         Ok(())
     }
 
@@ -420,31 +449,41 @@ where
         if self.current_job.is_some_and(|id| !self.jobs.contains(id)) {
             self.current_job = None;
             self.work = None;
+            self.standby.discard();
         }
         if self.vardiff.retarget(Instant::now()) {
             self.reissue().await?;
         }
         self.request_work();
+        self.request_standby();
         Ok(())
     }
 
     async fn issue(&mut self, work: &Arc<Work>) -> Result<()> {
-        let Some(miner) = &self.miner else {
+        if self.miner.is_none() {
             return Ok(());
-        };
+        }
+        self.standby.discard();
+        self.standby.track(work);
         let template = &work.template;
         self.vardiff.set_ceiling(template.network_difficulty());
+        let share_target = target_for(u128::from(self.vardiff.difficulty())).max(template.target);
+        let (job, notice) = self.make_job(work, share_target);
+        self.activate(job);
+        self.send(ServerMessage::SetTarget(hex::encode(share_target)))
+            .await?;
+        self.send(ServerMessage::Notify(notice)).await
+    }
+
+    fn make_job(&mut self, work: &Arc<Work>, share_target: [u8; 32]) -> (Job, JobNotice) {
+        let template = &work.template;
         let tag = self.hub.config.tag.as_deref().unwrap_or(&self.tag);
         let extranonce = fresh_extranonce(tag);
         let header = template.header(&extranonce, &[0; 32]);
         let issue = self.jobs.next_issue().to_be_bytes();
         let header_id = crate::pow::template::block_id(&header);
         let id = domain_hash(JOB_DOMAIN, &[&template.id.0, &header_id.0, &issue]);
-        let share_target = target_for(u128::from(self.vardiff.difficulty())).max(template.target);
         let weight = u64::try_from(difficulty_of(&share_target)).unwrap_or(u64::MAX);
-        self.hub
-            .stats
-            .difficulty(&miner.key, weight, self.vardiff.is_fixed());
         let notice = JobNotice {
             job_id: id.to_hex(),
             header: hex::encode(header),
@@ -456,17 +495,24 @@ where
             // Consume the template after this session finds a block.
             single_block: true,
         };
-        self.jobs.insert(Job {
+        let job = Job {
             id,
             work: Arc::clone(work),
             extranonce,
             share_target,
             weight,
-        });
-        self.current_job = Some(id);
-        self.send(ServerMessage::SetTarget(hex::encode(share_target)))
-            .await?;
-        self.send(ServerMessage::Notify(notice)).await
+        };
+        (job, notice)
+    }
+
+    fn activate(&mut self, job: Job) {
+        if let Some(miner) = &self.miner {
+            self.hub
+                .stats
+                .difficulty(&miner.key, job.weight, self.vardiff.is_fixed());
+        }
+        self.current_job = Some(job.id);
+        self.jobs.insert(job);
     }
 
     pub(super) async fn reissue(&mut self) -> Result<()> {
@@ -491,6 +537,7 @@ where
             .as_ref()
             .is_some_and(|work| work.template.id == template);
         if current {
+            self.standby.discard();
             self.work = None;
             self.current_job = None;
             self.request_work();
@@ -507,12 +554,14 @@ where
         if self.work.is_some()
             || filler.template.registration_window_end < self.hub.registration_height()
             || self.spent_empty == Some(filler.template.id)
+            || self.standby.issued.contains(&filler.template.id)
         {
             return Ok(());
         }
         self.issue(&filler).await?;
         self.work = Some(filler);
         self.work_since = Instant::now();
+        self.request_standby();
         Ok(())
     }
 

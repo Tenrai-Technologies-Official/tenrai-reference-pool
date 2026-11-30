@@ -46,6 +46,7 @@ where
         let Some(key) = self.miner.as_ref().map(|miner| miner.key.clone()) else {
             return Ok(());
         };
+        let mut promoted = false;
         match checked {
             Ok(accepted) => {
                 let template = &accepted.job.work.template;
@@ -99,6 +100,7 @@ where
                         self.jobs.release(accepted.job.id, nonce);
                         self.send(ServerMessage::reject(id, RejectReason::RateLimited))
                             .await?;
+                        self.reissue_after_standby_failure(accepted.job.id).await?;
                         return Ok(());
                     }
                     Err(AcceptanceError::Unknown(error)) => {
@@ -117,7 +119,8 @@ where
                     if !leased {
                         self.spent_empty = Some(template_id);
                     }
-                    retired = self.retire(template_id);
+                    promoted = self.promote_standby(template_id, accepted.job.id);
+                    retired = !promoted && self.retire(template_id);
                 }
                 self.hub.stats.protocol_share(self.protocol, None);
                 self.send(ServerMessage::reply(id, Value::Bool(true)))
@@ -179,9 +182,12 @@ where
                     bail!("banned for invalid shares");
                 }
                 self.send(ServerMessage::reject(id, reason)).await?;
+                if let Some(job_id) = Hash384::from_hex(job_id) {
+                    self.reissue_after_standby_failure(job_id).await?;
+                }
             }
         }
-        if retargeted {
+        if retargeted && !promoted {
             self.reissue().await?;
         }
         Ok(())
