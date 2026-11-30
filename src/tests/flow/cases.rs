@@ -376,6 +376,102 @@ async fn failed_predecessor_commit_does_not_admit_standby() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    let subscribed = client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(subscribed["standby_v1"], true);
+    assert_eq!(subscribed["standby_window"], 6);
+    let rejected = client.call("mining.enable_standby", json!([7])).await;
+    assert_eq!(rejected["error"][0], RejectReason::Unsupported.code());
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6])).await["result"],
+        true
+    );
+    let changed = client.call("mining.enable_standby", json!([3])).await;
+    assert_eq!(changed["error"][0], RejectReason::Unsupported.code());
+    client.mine_block(0).await;
+
+    let mut jobs = Vec::<Value>::new();
+    while jobs.len() < 7 {
+        let row = client.read().await;
+        if row["method"] != "mining.standby" {
+            continue;
+        }
+        if jobs.is_empty() {
+            jobs.push(client.job.clone().unwrap());
+        }
+        let next = row["params"]["job"].clone();
+        assert_eq!(row["params"]["replaces"], jobs.last().unwrap()["job_id"]);
+        assert!(jobs.iter().all(|job| job["job_id"] != next["job_id"]));
+        assert_eq!(next["registration_height"], jobs[0]["registration_height"]);
+        assert_eq!(next["share_target"], jobs[0]["share_target"]);
+        assert_eq!(next["single_block"], true);
+        jobs.push(next);
+    }
+    let fetched = rig.node.templates();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.node.templates(), fetched);
+
+    let mut submissions = String::new();
+    let mut blocks = Vec::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let (nonce, block) = client.block_proof(job, 0);
+        blocks.push(block);
+        submissions.push_str(&json!({"id": 6000 + index, "method": "mining.submit", "params": ["rig", job["job_id"], hex::encode(nonce)]}).to_string());
+        submissions.push('\n');
+    }
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    client
+        .writer
+        .write_all(submissions.as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
+            .await
+            .is_err()
+    );
+    assert!(
+        blocks
+            .iter()
+            .all(|block| !rig.node.candidates().contains(block))
+    );
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+
+    let mut accepted = 0;
+    let mut confirmed = 0;
+    while accepted < jobs.len() {
+        let row = client.read().await;
+        if let Some(id) = row["id"].as_u64() {
+            assert_eq!(id, 6000 + accepted as u64);
+            assert_eq!(row["result"], true, "{row}");
+            accepted += 1;
+        } else if row["method"] == "mining.notify" && confirmed + 1 < jobs.len() {
+            confirmed += 1;
+            assert_eq!(confirmed, accepted);
+            assert_eq!(row["params"], jobs[confirmed]);
+        }
+    }
+    assert_eq!(confirmed, 6);
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let count: i64 = read
+        .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 8);
+    drop(read);
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn websocket_standby_accepts_two_distinct_blocks_in_order() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{
@@ -429,6 +525,7 @@ async fn websocket_standby_accepts_two_distinct_blocks_in_order() {
     let subscribed = next().await;
     assert_eq!(subscribed["id"], 1);
     assert_eq!(subscribed["result"]["standby_v1"], true);
+    assert!(subscribed["result"].get("standby_window").is_none());
     let prefix = hex::decode(subscribed["result"]["nonce_prefix"].as_str().unwrap()).unwrap();
     send(
         2,

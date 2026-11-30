@@ -9,6 +9,7 @@ pub const ALPN: &[u8] = b"tenrai-mining/1";
 pub const MAX_LINE_BYTES: usize = 16_384;
 pub const MAX_WORKER_BYTES: usize = 32;
 pub const DEFAULT_WORKER: &str = "default";
+pub(super) const MAX_STANDBY_WINDOW: u64 = 6;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JobNotice {
@@ -63,6 +64,7 @@ pub enum ClientMessage {
     },
     EnableStandby {
         id: Value,
+        window: Option<u64>,
     },
     Submit {
         id: Value,
@@ -201,14 +203,20 @@ impl ClientMessage {
                 password: text(1).unwrap_or_default(),
             },
             "mining.enable_standby" => {
-                if value
+                let window = match value
                     .get("params")
                     .and_then(Value::as_array)
-                    .is_none_or(|params| !params.is_empty())
+                    .map(Vec::as_slice)
                 {
-                    return Err(ProtocolError::Shape("standby parameters"));
-                }
-                Self::EnableStandby { id }
+                    Some([]) => None,
+                    Some([width]) => Some(
+                        width
+                            .as_u64()
+                            .ok_or(ProtocolError::Shape("standby width"))?,
+                    ),
+                    _ => return Err(ProtocolError::Shape("standby parameters")),
+                };
+                Self::EnableStandby { id, window }
             }
             "mining.submit" => Self::Submit {
                 id,

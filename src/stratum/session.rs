@@ -2,8 +2,8 @@ use super::{
     admission::{Judge, Lease, SESSION_SHARE_BURST},
     jobs::{Job, JobBook},
     protocol::{
-        ClientMessage, JobNotice, Protocol, RejectReason, ServerMessage, SubscribeResult,
-        printable, requested_difficulty, split_login,
+        ClientMessage, JobNotice, MAX_STANDBY_WINDOW, Protocol, RejectReason, ServerMessage,
+        SubscribeResult, printable, requested_difficulty, split_login,
     },
     vardiff::Vardiff,
     wire::{Inbound, Wire},
@@ -223,13 +223,18 @@ where
                 login,
                 password,
             } => self.authorize(id, &login, &password).await,
-            ClientMessage::EnableStandby { id }
-                if self.ready() && matches!(&self.wire, Wire::V1(_) | Wire::Web(_)) =>
+            ClientMessage::EnableStandby { id, window }
+                if self.ready()
+                    && match &self.wire {
+                        Wire::V1(_) => true,
+                        Wire::Web(_) => window.is_none(),
+                        Wire::V2(_) => false,
+                    }
+                    && self.standby.enable(window.unwrap_or(1)) =>
             {
-                self.standby.enabled = true;
                 self.send(ServerMessage::reply(id, Value::Bool(true))).await
             }
-            ClientMessage::EnableStandby { id } => {
+            ClientMessage::EnableStandby { id, .. } => {
                 self.send(ServerMessage::reject(id, RejectReason::Unsupported))
                     .await
             }
@@ -289,6 +294,9 @@ where
         let mut result = serde_json::to_value(result)?;
         if matches!(&self.wire, Wire::V1(_) | Wire::Web(_)) {
             result["standby_v1"] = Value::Bool(true);
+        }
+        if matches!(&self.wire, Wire::V1(_)) {
+            result["standby_window"] = Value::from(MAX_STANDBY_WINDOW);
         }
         self.send(ServerMessage::reply(id, result)).await?;
         self.request_work();
@@ -383,7 +391,7 @@ where
 
     pub(super) fn request_replacement(&mut self, template: Hash384) -> bool {
         self.pending_work.is_none()
-            && self.standby.ready.is_none()
+            && !self.standby.has_prepared()
             && self
                 .work
                 .as_ref()

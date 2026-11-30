@@ -1,25 +1,50 @@
 use super::{
-    AsyncRead, AsyncWrite, Hash384, Job, JobNotice, PendingWork, Result, ServerMessage, Session,
-    TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Work,
+    AsyncRead, AsyncWrite, Hash384, Job, JobNotice, MAX_STANDBY_WINDOW, PendingWork, Result,
+    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Work, target_for,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 const MAX_TEMPLATES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Standby {
-    pub(super) enabled: bool,
+    window: usize,
     armed: bool,
     pub(super) pending: Option<PendingWork>,
-    pub(super) ready: Option<(Hash384, Job, JobNotice)>,
+    ready: VecDeque<PreparedJob>,
     anchor: Option<Hash384>,
     pub(super) issued: BTreeSet<Hash384>,
 }
 
+struct PreparedJob {
+    replaces: Hash384,
+    job: Job,
+    notice: JobNotice,
+}
+
 impl Standby {
+    pub(super) fn enable(&mut self, width: u64) -> bool {
+        if !(1..=MAX_STANDBY_WINDOW).contains(&width) {
+            return false;
+        }
+        let width = width as usize;
+        if self.window != 0 && self.window != width {
+            return false;
+        }
+        self.window = width;
+        true
+    }
+
+    pub(super) fn has_prepared(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     pub(super) fn discard(&mut self) {
         self.pending = None;
-        self.ready = None;
+        self.ready.clear();
     }
 
     fn take_delivered(&mut self) -> Option<Arc<Work>> {
@@ -54,21 +79,21 @@ where
         if !self.standby.armed
             || self.pending_work.is_some()
             || self.standby.pending.is_some()
-            || self.standby.ready.is_some()
+            || self.standby.ready.len() >= self.standby.window
             || self.standby.issued.len() >= MAX_TEMPLATES
         {
             return;
         }
-        let (Some(active), Some(_)) = (&self.work, self.current_job) else {
+        let Some((_, tail, _)) = self.standby_parent() else {
             return;
         };
-        if active.template.registration_height != self.hub.registration_height() {
+        if tail.template.registration_height != self.hub.registration_height() {
             return;
         }
         if let Some(answer) =
             self.hub
                 .work
-                .request_standby(active, self.spent_empty, self.standby.issued.clone())
+                .request_standby(tail, self.spent_empty, self.standby.issued.clone())
         {
             self.standby.pending = Some((answer, TokioInstant::now() + WORK_WAIT));
         }
@@ -76,17 +101,18 @@ where
 
     pub(super) async fn assign_standby(&mut self, work: Result<Arc<Work>, String>) -> Result<()> {
         self.standby.pending = None;
-        let Some((replaces, job, notice)) = work.ok().and_then(|work| self.prepare_standby(&work))
-        else {
+        let Some(prepared) = work.ok().and_then(|work| self.prepare_standby(&work)) else {
             return Ok(());
         };
-        self.standby.track(&job.work);
-        self.standby.ready = Some((replaces, job, notice.clone()));
-        self.send(ServerMessage::Standby {
-            replaces: replaces.to_hex(),
-            job: notice,
-        })
-        .await
+        self.standby.track(&prepared.job.work);
+        let offer = ServerMessage::Standby {
+            replaces: prepared.replaces.to_hex(),
+            job: prepared.notice.clone(),
+        };
+        self.standby.ready.push_back(prepared);
+        self.send(offer).await?;
+        self.request_standby();
+        Ok(())
     }
 
     pub(in crate::stratum) fn take_delivered_standby(
@@ -95,7 +121,7 @@ where
     ) -> Option<Arc<Work>> {
         if self.current_job != Some(job_id)
             || self.pending_work.is_some()
-            || self.standby.ready.is_some()
+            || self.standby.has_prepared()
         {
             return None;
         }
@@ -103,14 +129,29 @@ where
         self.standby_eligible(&work).then_some(work)
     }
 
-    fn prepare_standby(&mut self, work: &Arc<Work>) -> Option<(Hash384, Job, JobNotice)> {
+    fn standby_parent(&self) -> Option<(Hash384, &Work, [u8; 32])> {
+        if let Some(tail) = self.standby.ready.back() {
+            return Some((tail.job.id, &tail.job.work, tail.job.share_target));
+        }
         let replaces = self.current_job?;
-        let share_target = self.jobs.share_target(replaces)?;
-        if !self.standby_eligible(work) {
+        Some((
+            replaces,
+            self.work.as_deref()?,
+            self.jobs.share_target(replaces)?,
+        ))
+    }
+
+    fn prepare_standby(&mut self, work: &Arc<Work>) -> Option<PreparedJob> {
+        let (replaces, tail, share_target) = self.standby_parent()?;
+        if work.fetched <= tail.fetched || !self.standby_eligible(work) {
             return None;
         }
         let (job, notice) = self.make_job(work, share_target);
-        Some((replaces, job, notice))
+        Some(PreparedJob {
+            replaces,
+            job,
+            notice,
+        })
     }
 
     fn standby_eligible(&self, work: &Work) -> bool {
@@ -136,7 +177,7 @@ where
         block_job: Hash384,
         delivered: Option<Arc<Work>>,
     ) -> Option<JobNotice> {
-        if !self.standby.enabled {
+        if self.standby.window == 0 {
             return None;
         }
         self.standby.armed = true;
@@ -145,14 +186,22 @@ where
             .as_ref()
             .filter(|work| work.template.id == template)?;
         self.standby.track(active);
-        let (replaces, job, notice) = self
+        let PreparedJob {
+            replaces,
+            job,
+            notice,
+        } = self
             .standby
             .ready
-            .take()
+            .pop_front()
             .or_else(|| self.prepare_standby(&delivered?))?;
         if replaces != block_job
             || Some(replaces) != self.current_job
             || !self.standby_usable(&job.work)
+            || self.standby.window > 1
+                && job.share_target
+                    != target_for(u128::from(self.vardiff.difficulty()))
+                        .max(job.work.template.target)
         {
             return None;
         }
@@ -172,8 +221,8 @@ where
         if self
             .standby
             .ready
-            .as_ref()
-            .is_some_and(|(replaces, _, _)| *replaces == job_id)
+            .front()
+            .is_some_and(|prepared| prepared.replaces == job_id)
         {
             self.reissue().await?;
         }
@@ -200,6 +249,6 @@ mod tests {
         let delivered = standby.take_delivered().unwrap();
         assert!(Arc::ptr_eq(&delivered, &next));
         assert!(standby.pending.is_none());
-        assert!(standby.ready.is_none());
+        assert!(!standby.has_prepared());
     }
 }
