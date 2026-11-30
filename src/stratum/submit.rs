@@ -63,7 +63,13 @@ where
                         .window_work(template.network_difficulty()),
                     fee_bps: self.hub.config.fees.bps(key.mode),
                 });
-                let prefetched = accepted.block && self.request_replacement(template.id);
+                let delivered = if accepted.block {
+                    self.take_delivered_standby(accepted.job.id)
+                } else {
+                    None
+                };
+                let prefetched =
+                    accepted.block && delivered.is_none() && self.request_replacement(template.id);
                 let receipt = self
                     .hub
                     .record_share(
@@ -119,7 +125,7 @@ where
                     if !leased {
                         self.spent_empty = Some(template_id);
                     }
-                    let notice = self.promote_standby(template_id, accepted.job.id);
+                    let notice = self.promote_standby(template_id, accepted.job.id, delivered);
                     promoted = notice.is_some();
                     retired = !promoted && self.retire(template_id);
                     notice

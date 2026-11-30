@@ -22,6 +22,16 @@ impl Standby {
         self.ready = None;
     }
 
+    fn take_delivered(&mut self) -> Option<Arc<Work>> {
+        let (answer, deadline) = self.pending.as_mut()?;
+        if TokioInstant::now() >= *deadline {
+            return None;
+        }
+        let work = answer.try_recv().ok()?;
+        self.pending = None;
+        work.ok()
+    }
+
     pub(super) fn track(&mut self, work: &Work) {
         if !self.armed {
             return;
@@ -66,23 +76,45 @@ where
 
     pub(super) async fn assign_standby(&mut self, work: Result<Arc<Work>, String>) -> Result<()> {
         self.standby.pending = None;
-        let (Ok(work), Some(replaces)) = (work, self.current_job) else {
+        let Some((replaces, job, notice)) = work.ok().and_then(|work| self.prepare_standby(&work))
+        else {
             return Ok(());
         };
-        let Some(share_target) = self.jobs.share_target(replaces) else {
-            return Ok(());
-        };
-        if !self.standby_usable(&work) || self.standby.issued.contains(&work.template.id) {
-            return Ok(());
-        }
-        let (job, notice) = self.make_job(&work, share_target);
-        self.standby.track(&work);
+        self.standby.track(&job.work);
         self.standby.ready = Some((replaces, job, notice.clone()));
         self.send(ServerMessage::Standby {
             replaces: replaces.to_hex(),
             job: notice,
         })
         .await
+    }
+
+    pub(in crate::stratum) fn take_delivered_standby(
+        &mut self,
+        job_id: Hash384,
+    ) -> Option<Arc<Work>> {
+        if self.current_job != Some(job_id)
+            || self.pending_work.is_some()
+            || self.standby.ready.is_some()
+        {
+            return None;
+        }
+        let work = self.standby.take_delivered()?;
+        self.standby_eligible(&work).then_some(work)
+    }
+
+    fn prepare_standby(&mut self, work: &Arc<Work>) -> Option<(Hash384, Job, JobNotice)> {
+        let replaces = self.current_job?;
+        let share_target = self.jobs.share_target(replaces)?;
+        if !self.standby_eligible(work) {
+            return None;
+        }
+        let (job, notice) = self.make_job(work, share_target);
+        Some((replaces, job, notice))
+    }
+
+    fn standby_eligible(&self, work: &Work) -> bool {
+        self.standby_usable(work) && !self.standby.issued.contains(&work.template.id)
     }
 
     fn standby_usable(&self, work: &Work) -> bool {
@@ -102,6 +134,7 @@ where
         &mut self,
         template: Hash384,
         block_job: Hash384,
+        delivered: Option<Arc<Work>>,
     ) -> Option<JobNotice> {
         if !self.standby.enabled {
             return None;
@@ -112,13 +145,18 @@ where
             .as_ref()
             .filter(|work| work.template.id == template)?;
         self.standby.track(active);
-        let (replaces, job, notice) = self.standby.ready.take()?;
+        let (replaces, job, notice) = self
+            .standby
+            .ready
+            .take()
+            .or_else(|| self.prepare_standby(&delivered?))?;
         if replaces != block_job
             || Some(replaces) != self.current_job
             || !self.standby_usable(&job.work)
         {
             return None;
         }
+        self.standby.track(&job.work);
         self.jobs.retire_template(template);
         self.work_since = job.work.fetched;
         self.work = Some(Arc::clone(&job.work));
@@ -140,5 +178,28 @@ where
             self.reissue().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::work;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn work_delivered_during_verification_can_be_taken_without_waiting() {
+        let (sender, receiver) = oneshot::channel();
+        let mut standby = Standby {
+            pending: Some((receiver, TokioInstant::now() + WORK_WAIT)),
+            ..Standby::default()
+        };
+        assert!(standby.take_delivered().is_none());
+        let next = work([0xff; 32], 6);
+        assert!(sender.send(Ok(Arc::clone(&next))).is_ok());
+        let delivered = standby.take_delivered().unwrap();
+        assert!(Arc::ptr_eq(&delivered, &next));
+        assert!(standby.pending.is_none());
+        assert!(standby.ready.is_none());
     }
 }
