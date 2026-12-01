@@ -13,9 +13,6 @@ use thiserror::Error;
 use trust::{HEADER_NONCE, NodeTrust, NodeTrustError, SignedCall};
 use url::Url;
 
-const BUSY_RETRIES: u32 = 4;
-const DEFAULT_RETRY_MILLIS: u64 = 250;
-const MAX_RETRY_MILLIS: u64 = 2_000;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Client for the node's mining endpoint and public API.
@@ -199,7 +196,6 @@ struct ErrorDocument {
     #[serde(default)]
     code: Option<String>,
     message: String,
-    retry_after_millis: Option<u64>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -375,47 +371,31 @@ impl NodeClient {
         };
         let body =
             serde_json::to_vec(&request).map_err(|error| NodeError::Answer(error.to_string()))?;
-        for _ in 0..BUSY_RETRIES {
-            let reply = self
-                .request(
-                    Method::POST,
-                    &self.mining,
-                    "v1/mining/candidates",
-                    body.clone(),
-                )
-                .await?;
-            if reply.status.is_success() {
-                let answer: CandidateResponse = decode(reply)?;
-                if Hash384::from_hex(&answer.block_id) != Some(block_id(header)) {
-                    return Err(NodeError::BlockId);
-                }
-                return Ok(match answer.status.as_str() {
-                    "accepted" => Submission::Accepted,
-                    "known" => Submission::Known,
-                    other => Submission::Rejected(format!("unexpected status {other}")),
-                });
+        let reply = self
+            .request(Method::POST, &self.mining, "v1/mining/candidates", body)
+            .await?;
+        if reply.status.is_success() {
+            let answer: CandidateResponse = decode(reply)?;
+            if Hash384::from_hex(&answer.block_id) != Some(block_id(header)) {
+                return Err(NodeError::BlockId);
             }
-            let status = reply.status;
-            let error = error_document(&reply.body, status);
-            match status {
-                StatusCode::SERVICE_UNAVAILABLE => {
-                    let wait = error
-                        .retry_after_millis
-                        .unwrap_or(DEFAULT_RETRY_MILLIS)
-                        .min(MAX_RETRY_MILLIS);
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                }
-                StatusCode::CONFLICT => return Ok(Submission::Stale(error.message)),
-                StatusCode::BAD_REQUEST => return Ok(Submission::Rejected(error.message)),
-                _ => {
-                    return Err(NodeError::Status {
-                        status,
-                        message: error.message,
-                    });
-                }
-            }
+            return Ok(match answer.status.as_str() {
+                "accepted" => Submission::Accepted,
+                "known" => Submission::Known,
+                other => Submission::Rejected(format!("unexpected status {other}")),
+            });
         }
-        Err(NodeError::Busy)
+        let status = reply.status;
+        let error = error_document(&reply.body, status);
+        match status {
+            StatusCode::SERVICE_UNAVAILABLE => Err(NodeError::Busy),
+            StatusCode::CONFLICT => Ok(Submission::Stale(error.message)),
+            StatusCode::BAD_REQUEST => Ok(Submission::Rejected(error.message)),
+            _ => Err(NodeError::Status {
+                status,
+                message: error.message,
+            }),
+        }
     }
 
     /// Positive retained block facts. Missing history never establishes global absence.
@@ -607,7 +587,6 @@ fn error_document(body: &[u8], status: StatusCode) -> ErrorDocument {
         } else {
             text.trim().chars().take(200).collect()
         },
-        retry_after_millis: None,
         reason: None,
     })
 }

@@ -4,10 +4,11 @@ impl Op {
     const fn block_retry(&self) -> bool {
         matches!(
             self,
-            Self::BlockOutcome {
-                status: BlockStatus::Pending,
-                ..
-            }
+            Self::BlockAttempts { .. }
+                | Self::BlockOutcome {
+                    status: BlockStatus::Pending,
+                    ..
+                }
         )
     }
 
@@ -71,6 +72,7 @@ impl Op {
             Self::Telemetry(record) => record.kind(),
             Self::BlockFound { .. } => "found",
             Self::BlockProgress { .. } => "block progress",
+            Self::BlockAttempts { .. } => "block retry schedule",
             Self::BlockOutcome { .. } if self.block_retry() => "block retry schedule",
             Self::BlockOutcome { .. } => "durable block outcome",
             Self::BlockState { .. } => "state",
@@ -100,6 +102,15 @@ mod tests {
 
     #[test]
     fn only_pending_block_outcomes_are_batched_as_retry_metadata() {
+        let attempts = Op::BlockAttempts {
+            rows: vec![(1, true), (2, false)],
+            retry_height: 10,
+            at: 1000,
+            done: oneshot::channel().0,
+        };
+        assert!(attempts.flush_soon());
+        assert!(!attempts.durable());
+        assert!(!attempts.urgent());
         let outcome = |status| Op::BlockOutcome {
             id: 1,
             retry_height: 10,

@@ -91,6 +91,12 @@ pub enum Op {
         rows: Vec<(Hash384, crate::blocks::Stage)>,
         done: oneshot::Sender<Result<(), String>>,
     },
+    BlockAttempts {
+        rows: Vec<(i64, bool)>,
+        retry_height: u64,
+        at: u64,
+        done: oneshot::Sender<Result<(), String>>,
+    },
     BlockOutcome {
         id: i64,
         retry_height: u64,
@@ -556,6 +562,15 @@ fn apply(
         }
         Op::BlockProgress { rows, done } => {
             accepted::progress(transaction, &rows)?;
+            replies.push(answer(done, ()));
+        }
+        Op::BlockAttempts {
+            rows,
+            retry_height,
+            at,
+            done,
+        } => {
+            accepted::block_attempts(transaction, &rows, retry_height, at)?;
             replies.push(answer(done, ()));
         }
         Op::BlockOutcome {

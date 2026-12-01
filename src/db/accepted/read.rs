@@ -4,6 +4,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub const OPEN_PAGE: usize = 256;
 pub const PAYLOAD_PAGE: usize = 16;
+pub(crate) const PAYLOAD_RETRY_MILLIS: u64 = 5_000;
+const FRESH_ID_WINDOW: i64 = 512;
+const FRESH_ANCHOR_LOOKBACK: i64 = 2;
+const REPLAY_SCAN: i64 = 256;
 
 pub fn open_page(
     connection: &Connection,
@@ -80,72 +84,133 @@ pub struct Payload {
     pub body_hex: String,
 }
 
-/// At most sixteen bounded payloads are read. The cursor rotates independently of settlement.
+#[cfg(test)]
 pub fn payloads(connection: &Connection, after: i64) -> rusqlite::Result<Vec<Payload>> {
-    payload_partition(connection, after, 0, 1, 0)
+    let mut query = connection.prepare_cached(
+        "SELECT p.block_id,p.header,p.body_hex FROM found_payload p JOIN blocks b ON b.id=p.block_id
+         WHERE b.status<2 AND p.block_id>?1 ORDER BY p.block_id LIMIT ?2",
+    )?;
+    query
+        .query_map(params![after, PAYLOAD_PAGE as i64], |row| {
+            payload(connection, row)
+        })?
+        .collect()
 }
 
-pub fn payload_partition(
+pub fn fresh_payloads(
     connection: &Connection,
-    after: i64,
     slot: usize,
     slots: usize,
     height: u64,
 ) -> rusqlite::Result<Vec<Payload>> {
-    payload_partition_at(
-        connection,
-        after,
-        slot,
-        slots,
-        height,
-        crate::db::now_millis(),
-    )
+    let (slot, slots) = partition(slot, slots)?;
+    let height = i64::try_from(height).map_err(|_| invalid("invalid registration height"))?;
+    let anchor = (height - 1).max(0);
+    let mut query = connection.prepare_cached(
+        "SELECT p.block_id,p.header,p.body_hex
+         FROM found_payload p INDEXED BY found_payload_retry CROSS JOIN blocks b ON b.id=p.block_id
+         WHERE p.retry_at=0 AND p.block_id > (SELECT MAX(block_id) FROM found_payload)-?1
+           AND p.block_id % ?2 = ?3 AND b.status<2 AND b.progress=0 AND b.window_end>=?4
+           AND b.height BETWEEN ?5 AND ?6 ORDER BY p.block_id DESC LIMIT ?7",
+    )?;
+    query
+        .query_map(
+            params![
+                FRESH_ID_WINDOW,
+                slots,
+                slot,
+                height,
+                (anchor - FRESH_ANCHOR_LOOKBACK).max(0),
+                anchor,
+                PAYLOAD_PAGE as i64
+            ],
+            |row| payload(connection, row),
+        )?
+        .collect()
 }
 
-pub(super) fn payload_partition_at(
-    connection: &Connection,
+#[derive(Clone, Copy, Default)]
+pub struct ReplayCursor {
     after: i64,
+    through: i64,
+}
+
+pub fn replay_payload(
+    connection: &Connection,
+    mut cursor: ReplayCursor,
     slot: usize,
     slots: usize,
     height: u64,
     now: u64,
-) -> rusqlite::Result<Vec<Payload>> {
+) -> rusqlite::Result<(ReplayCursor, Option<Payload>)> {
+    let (slot, slots) = partition(slot, slots)?;
+    let height = i64::try_from(height).map_err(|_| invalid("invalid registration height"))?;
+    if cursor.after == cursor.through {
+        cursor.after = 0;
+        cursor.through = connection.query_row(
+            "SELECT COALESCE(MAX(block_id),0) FROM found_payload",
+            [],
+            |row| row.get(0),
+        )?;
+    }
+    let mut query = connection.prepare_cached(
+        "WITH page AS MATERIALIZED (
+           SELECT block_id,retry_at FROM found_payload WHERE block_id>?1 AND block_id<=?2
+           ORDER BY block_id LIMIT ?3
+         )
+         SELECT p.block_id,b.id IS NOT NULL FROM page p LEFT JOIN blocks b ON b.id=p.block_id
+           AND p.block_id % ?4 = ?5 AND b.status<2 AND b.progress=0 AND b.height<?6 AND b.window_end>=?6
+           AND (p.retry_at<=?7 OR p.retry_at>?8) ORDER BY p.block_id",
+    )?;
+    let mut rows = query.query(params![
+        cursor.after,
+        cursor.through,
+        REPLAY_SCAN,
+        slots,
+        slot,
+        height,
+        crate::db::int(now.into()),
+        crate::db::int(now.saturating_add(PAYLOAD_RETRY_MILLIS).into()),
+    ])?;
+    let start = cursor.after;
+    while let Some(row) = rows.next()? {
+        cursor.after = row.get(0)?;
+        if row.get::<_, bool>(1)? {
+            let selected = connection.query_row(
+                "SELECT block_id,header,body_hex FROM found_payload WHERE block_id=?1",
+                [cursor.after],
+                |row| payload(connection, row),
+            )?;
+            return Ok((cursor, Some(selected)));
+        }
+    }
+    if cursor.after == start {
+        cursor.after = cursor.through;
+    }
+    Ok((cursor, None))
+}
+
+fn partition(slot: usize, slots: usize) -> rusqlite::Result<(i64, i64)> {
     if slots == 0 || slots > 64 || slot >= slots {
         return Err(invalid("invalid outbox partition"));
     }
-    let mut query=connection.prepare(
-        "SELECT p.block_id,p.header,p.body_hex FROM found_payload p JOIN blocks b ON b.id=p.block_id
-         WHERE b.status<2 AND p.block_id>?1 AND p.block_id % ?3 = ?4
-          AND (?5=0 OR (b.progress=0 AND b.window_end>=?5
-           AND (p.retry_height<=?5 OR p.retry_at<=?6 OR p.retry_at>?7))) ORDER BY p.block_id LIMIT ?2")?;
-    query
-        .query_map(
-            params![
-                after,
-                PAYLOAD_PAGE as i64,
-                slots as i64,
-                slot as i64,
-                i64::try_from(height).map_err(|_| invalid("invalid registration height"))?,
-                crate::db::int(u128::from(now)),
-                crate::db::int(u128::from(now.saturating_add(5000)))
-            ],
-            |row| {
-                let id: i64 = row.get(0)?;
-                let header: Vec<u8> = row.get(1)?;
-                let body_hex: String = row.get(2)?;
-                if body_hex.len() > super::MAX_BODY_HEX {
-                    return Err(invalid("oversized durable work body"));
-                }
-                Ok(Payload {
-                    block: super::read_block(connection, id).map_err(|e| invalid(e.to_string()))?,
-                    header: header
-                        .try_into()
-                        .map_err(|_| invalid("malformed durable work header"))?,
-                    body_hex,
-                })
-            },
-        )?
-        .collect()
+    Ok((slot as i64, slots as i64))
+}
+
+fn payload(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Payload> {
+    let id: i64 = row.get(0)?;
+    let header: Vec<u8> = row.get(1)?;
+    let body_hex: String = row.get(2)?;
+    if body_hex.len() > super::MAX_BODY_HEX {
+        return Err(invalid("oversized durable work body"));
+    }
+    Ok(Payload {
+        block: super::read_block(connection, id).map_err(|e| invalid(e.to_string()))?,
+        header: header
+            .try_into()
+            .map_err(|_| invalid("malformed durable work header"))?,
+        body_hex,
+    })
 }
 
 /// Reconnect lookup only acknowledges the original authenticated address. It never creates work.

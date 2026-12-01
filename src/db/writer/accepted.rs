@@ -203,6 +203,30 @@ pub(super) fn progress(
     Ok(())
 }
 
+pub(super) fn block_attempts(
+    transaction: &Transaction<'_>,
+    rows: &[(i64, bool)],
+    retry_height: u64,
+    at: u64,
+) -> Result<()> {
+    use crate::db::accepted::read::{PAYLOAD_PAGE, PAYLOAD_RETRY_MILLIS};
+    anyhow::ensure!(rows.len() <= PAYLOAD_PAGE, "too many found-work attempts");
+    let retry_at = int(at.saturating_add(PAYLOAD_RETRY_MILLIS).into());
+    let retry_height = i64::try_from(retry_height)?;
+    let mut schedule = transaction.prepare_cached(
+        "UPDATE found_payload SET retry_height=MAX(retry_height,?2),retry_at=?3 WHERE block_id=?1
+         AND EXISTS (SELECT 1 FROM blocks WHERE id=?1 AND status<2 AND progress=0)",
+    )?;
+    let mut pending = transaction
+        .prepare_cached("UPDATE blocks SET status=1 WHERE id=?1 AND status=0 AND progress=0")?;
+    for &(id, acknowledged) in rows {
+        if schedule.execute(params![id, retry_height, retry_at])? == 1 && acknowledged {
+            pending.execute([id])?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn outcome(
     transaction: &Transaction<'_>,

@@ -15,8 +15,11 @@ use anyhow::{Result, anyhow, ensure};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const REPLAY_INTERVAL: Duration = Duration::from_millis(500);
+const OUTBOX_IDLE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Stage {
@@ -156,8 +159,6 @@ impl Blocks {
     }
 }
 
-/// Retain pending intents until settlement. Rotate the cursor after each attempt.
-/// Retry on a new head or after five seconds.
 pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task::JoinHandle<()>> {
     let mut jobs = Vec::new();
     let workers = workers.clamp(1, 64);
@@ -165,7 +166,8 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
         let hub = Arc::clone(&hub);
         let node = node.clone();
         jobs.push(crate::lifecycle::spawn(hub.shutdown.clone(), async move {
-            let mut after = 0_i64;
+            let mut cursor = read::ReplayCursor::default();
+            let mut next_replay = Instant::now();
             loop {
                 if *hub.shutdown.borrow() {
                     return;
@@ -174,9 +176,7 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
                 let page = match hub
                     .blocks
                     .reader
-                    .read(move |c| {
-                        read::payload_partition(c, after, slot, workers, registration_height)
-                    })
+                    .read(move |c| read::fresh_payloads(c, slot, workers, registration_height))
                     .await
                 {
                     Ok(page) => page,
@@ -186,55 +186,88 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
                         continue;
                     }
                 };
-                if page.is_empty() {
-                    after = 0;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                let fresh = !page.is_empty();
+                if submit_page(&hub, &node, page).await {
+                    tokio::time::sleep(OUTBOX_IDLE).await;
                     continue;
                 }
-                for payload in page {
-                    after = payload.block.id;
-                    let block = &payload.block;
-                    // A lost reply can leave a registered block. Check its status before expiring it.
-                    if hub.registration_height() > block.window_end {
-                        continue;
-                    }
-                    let answer = match node.submit(&payload.header, &payload.body_hex).await {
-                        Ok(answer) => answer,
-                        Err(error) => {
-                            tracing::debug!("durable block submission will retry: {error}");
-                            continue;
-                        }
-                    };
-                    match answer {
-                        Submission::Accepted => hub.tally.accepted(block.height),
-                        Submission::Known => {}
-                        // A rejection can follow an earlier acceptance. Keep the intent until lookup resolves it.
-                        Submission::Stale(reason) | Submission::Rejected(reason) => {
-                            tracing::debug!("found block awaits authoritative lookup: {reason}");
-                            continue;
-                        }
-                    }
-                    if let Err(error) = hub
-                        .writer
-                        .call(|done| Op::BlockOutcome {
-                            id: block.id,
-                            retry_height: hub.registration_height().saturating_add(1),
-                            status: BlockStatus::Pending,
-                            reason: None,
-                            at: now_millis(),
-                            done,
+                if Instant::now() >= next_replay {
+                    next_replay = Instant::now() + REPLAY_INTERVAL;
+                    let height = hub.registration_height();
+                    match hub
+                        .blocks
+                        .reader
+                        .read(move |c| {
+                            read::replay_payload(c, cursor, slot, workers, height, now_millis())
                         })
                         .await
                     {
-                        tracing::warn!(
-                            "found-work outcome is uncertain; durable intent retained: {error:#}"
-                        );
+                        Ok((next, replay)) => {
+                            cursor = next;
+                            if replay.is_some() && submit_page(&hub, &node, replay).await {
+                                tokio::time::sleep(OUTBOX_IDLE).await;
+                            }
+                        }
+                        Err(error) => tracing::warn!("cannot read found-work replay: {error:#}"),
                     }
+                }
+                if !fresh {
+                    tokio::time::sleep(OUTBOX_IDLE).await;
                 }
             }
         }));
     }
     jobs
+}
+
+async fn submit_page(
+    hub: &Hub,
+    node: &NodeClient,
+    page: impl IntoIterator<Item = read::Payload>,
+) -> bool {
+    let mut attempts = Vec::new();
+    let mut unavailable = false;
+    for payload in page {
+        let block = &payload.block;
+        if hub.registration_height() > block.window_end {
+            continue;
+        }
+        let acknowledged = match node.submit(&payload.header, &payload.body_hex).await {
+            Ok(Submission::Accepted) => {
+                hub.tally.accepted(block.height);
+                true
+            }
+            Ok(Submission::Known) => true,
+            Ok(Submission::Stale(reason) | Submission::Rejected(reason)) => {
+                tracing::debug!("found block awaits authoritative lookup: {reason}");
+                false
+            }
+            Err(error) => {
+                tracing::debug!("durable block submission will retry: {error}");
+                unavailable = true;
+                false
+            }
+        };
+        attempts.push((block.id, acknowledged));
+        if unavailable {
+            break;
+        }
+    }
+    if !attempts.is_empty()
+        && let Err(error) = hub
+            .writer
+            .call(|done| Op::BlockAttempts {
+                rows: attempts,
+                retry_height: hub.registration_height().saturating_add(1),
+                at: now_millis(),
+                done,
+            })
+            .await
+    {
+        tracing::warn!("found-work outcome is uncertain; durable intent retained: {error:#}");
+        return true;
+    }
+    unavailable
 }
 
 pub fn short(address: &str) -> &str {

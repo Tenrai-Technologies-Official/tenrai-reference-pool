@@ -182,35 +182,24 @@ fn retry_filters_keep_payloads_live_on_a_halted_head_and_across_clock_rollback()
         [block.id],
     )
     .unwrap();
+    let due = |height, now| {
+        read::replay_payload(&c, Default::default(), 0, 1, height, now)
+            .unwrap()
+            .1
+            .is_some()
+    };
+    assert!(!due(11, 1001));
+    assert!(!due(12, 1001), "a new cut does not bypass the delay");
     assert!(
-        read::payload_partition_at(&c, 0, 0, 1, 10, 1001)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        read::payload_partition_at(&c, 0, 0, 1, 11, 1001)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        read::payload_partition_at(&c, 0, 0, 1, 10, 6000)
-            .unwrap()
-            .len(),
-        1,
+        due(11, 6000),
         "a halted head still retries after five seconds"
     );
-    assert_eq!(
-        read::payload_partition_at(&c, 0, 0, 1, 10, 0)
-            .unwrap()
-            .len(),
-        1,
+    assert!(
+        due(11, 0),
         "clock rollback cannot postpone the retry indefinitely"
     );
     assert!(
-        read::payload_partition_at(&c, 0, 0, 1, 101, 0)
-            .unwrap()
-            .is_empty(),
+        !due(101, 0),
         "the actual registration height determines eligibility"
     );
     assert_eq!(
@@ -218,6 +207,40 @@ fn retry_filters_keep_payloads_live_on_a_halted_head_and_across_clock_rollback()
         1,
         "no retry predicate deletes the durable payload"
     );
+}
+
+#[test]
+fn current_first_attempts_and_old_replays_get_bounded_disjoint_turns() {
+    let c = memory();
+    c.execute_batch(
+        "WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM seq WHERE id<530)
+         INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,found_at,
+                            network_difficulty,round_work,fee_bps)
+         SELECT id,printf('%096x',id),0,0,1,1,
+                CASE WHEN id=1 OR id BETWEEN 490 AND 529 THEN 99 ELSE 80 END,200,0,1,1,0 FROM seq;
+         INSERT INTO found_payload(block_id,retry_at,header,body_hex)
+         SELECT id,CASE WHEN id=1 OR id>=490 THEN 0 WHEN id=400 THEN 5000 ELSE 7000 END,
+                zeroblob(312),'00' FROM blocks;",
+    )
+    .unwrap();
+    for (slot, latest) in [(0, 528), (1, 529)] {
+        let fresh = read::fresh_payloads(&c, slot, 2, 100).unwrap();
+        let ids: Vec<_> = fresh.iter().map(|payload| payload.block.id).collect();
+        assert_eq!(
+            ids,
+            (0..read::PAYLOAD_PAGE)
+                .map(|offset| latest - 2 * offset as i64)
+                .collect::<Vec<_>>()
+        );
+    }
+    let (_, old_first_attempt) =
+        read::replay_payload(&c, Default::default(), 1, 2, 100, 6000).unwrap();
+    assert_eq!(old_first_attempt.unwrap().block.id, 1);
+    let (cursor, empty_page) =
+        read::replay_payload(&c, Default::default(), 0, 2, 100, 6000).unwrap();
+    assert!(empty_page.is_none());
+    let (_, next_page) = read::replay_payload(&c, cursor, 0, 2, 100, 6000).unwrap();
+    assert_eq!(next_page.unwrap().block.id, 400);
 }
 
 #[tokio::test]
@@ -228,25 +251,23 @@ async fn registered_work_skips_submissions_and_retains_payload_until_reward_cred
     found(&mut work);
     let receipt = writer.accept(work).await.unwrap();
     let block = receipt.block.unwrap();
-    let pending = |retry_height, at| {
-        move |done| Op::BlockOutcome {
-            id: block.id,
+    let attempt = |acknowledged, retry_height, at| {
+        move |done| Op::BlockAttempts {
+            rows: vec![(block.id, acknowledged)],
             retry_height,
-            status: db::BlockStatus::Pending,
-            reason: None,
             at,
             done,
         }
     };
     assert_eq!(
         reader
-            .read(|c| read::payload_partition_at(c, 0, 0, 1, 10, 1000))
+            .read(|c| read::fresh_payloads(c, 0, 1, 11))
             .await
             .unwrap()
             .len(),
         1
     );
-    assert!(writer.call(pending(11, 1000)).await.unwrap());
+    writer.call(attempt(false, 11, 1000)).await.unwrap();
     writer.shutdown().await.unwrap();
     drop(reader);
     drop(writer);
@@ -254,15 +275,27 @@ async fn registered_work_skips_submissions_and_retains_payload_until_reward_cred
         .await
         .unwrap();
     let (writer, reader, thread) = db::open(&path).unwrap();
-    assert_eq!(
+    let state: (i64, u64) = reader.read(move |c| c.query_row(
+        "SELECT b.status,p.retry_at FROM blocks b JOIN found_payload p ON p.block_id=b.id WHERE b.id=?1",
+        [block.id], |row| Ok((row.get(0)?, row.get(1)?)),
+    )).await.unwrap();
+    assert_eq!(state, (0, 6000));
+    assert!(
         reader
-            .read(|c| read::payload_partition_at(c, 0, 0, 1, 11, 1001))
+            .read(|c| read::fresh_payloads(c, 0, 1, 12))
             .await
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
-    assert!(writer.call(pending(12, 1001)).await.unwrap());
+    assert!(
+        reader
+            .read(|c| read::replay_payload(c, Default::default(), 0, 1, 12, 6000))
+            .await
+            .unwrap()
+            .1
+            .is_some()
+    );
+    writer.call(attempt(true, 13, 6000)).await.unwrap();
     writer
         .call(|done| Op::BlockProgress {
             rows: vec![(block.hash, crate::blocks::Stage::Registered)],
@@ -270,25 +303,26 @@ async fn registered_work_skips_submissions_and_retains_payload_until_reward_cred
         })
         .await
         .unwrap();
-    assert!(!writer.call(pending(13, 1002)).await.unwrap());
+    writer.call(attempt(false, 14, 6001)).await.unwrap();
     assert!(
         reader
-            .read(|c| read::payload_partition_at(c, 0, 0, 1, 12, 6001))
+            .read(|c| read::replay_payload(c, Default::default(), 0, 1, 13, 11000))
             .await
             .unwrap()
-            .is_empty()
+            .1
+            .is_none()
     );
-    let retry: (u64, u64) = reader
+    let retry: (i64, u64, u64) = reader
         .read(move |c| {
             c.query_row(
-                "SELECT retry_height,retry_at FROM found_payload WHERE block_id=?1",
+                "SELECT b.status,p.retry_height,p.retry_at FROM blocks b JOIN found_payload p ON p.block_id=b.id WHERE b.id=?1",
                 [block.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
         })
         .await
         .unwrap();
-    assert_eq!(retry, (12, 6001));
+    assert_eq!(retry, (1, 13, 11000));
     writer
         .call(|done| Op::BlockProgress {
             rows: vec![
@@ -308,10 +342,11 @@ async fn registered_work_skips_submissions_and_retains_payload_until_reward_cred
     let (writer, reader, thread) = db::open(&path).unwrap();
     assert!(
         reader
-            .read(|c| read::payload_partition_at(c, 0, 0, 1, 13, 7000))
+            .read(|c| read::replay_payload(c, Default::default(), 0, 1, 14, 12000))
             .await
             .unwrap()
-            .is_empty()
+            .1
+            .is_none()
     );
     let retained = reader.read(|c| read::payloads(c, 0)).await.unwrap();
     assert_eq!(retained.len(), 1);
