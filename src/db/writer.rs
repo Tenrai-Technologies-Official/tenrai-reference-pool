@@ -1,13 +1,14 @@
-use super::{BlockIds, BlockStatus, PayoutStatus, int, put_setting};
+use super::{BlockIds, BlockStatus, PayoutStatus, Reader, int, put_setting};
 use crate::{chain::Hash384, config::Mode};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
 
 const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 8_192;
@@ -162,6 +163,10 @@ pub enum Op {
         height: u64,
         done: oneshot::Sender<Result<bool, String>>,
     },
+    RetireWorkers {
+        before: u64,
+        done: oneshot::Sender<Result<bool, String>>,
+    },
     Prune {
         shares_before: u64,
         hashrate_before: u64,
@@ -169,10 +174,9 @@ pub enum Op {
         splits_before: u64,
         sources_before: u64,
     },
-    /// Deletes old closed blocks beyond the newest `keep`; replies with the count.
     TrimBlocks {
-        before: Option<u64>,
-        keep: Option<u64>,
+        candidates: Vec<(i64, String)>,
+        lease: Arc<OwnedMutexGuard<()>>,
         done: oneshot::Sender<Result<usize, String>>,
     },
     Setting {
@@ -190,6 +194,7 @@ pub struct Writer {
     replaying: std::sync::Arc<tokio::sync::Semaphore>,
     pending: std::sync::Arc<super::accepted::pending::PendingWork>,
     telemetry: telemetry::Budget,
+    block_trimming: Arc<Mutex<()>>,
     _checkpoint: std::sync::Arc<super::checkpoint::Owner>,
 }
 
@@ -225,6 +230,7 @@ impl Writer {
                 )),
                 pending: std::sync::Arc::new(super::accepted::pending::PendingWork::default()),
                 telemetry: telemetry::Budget::default(),
+                block_trimming: Arc::default(),
                 _checkpoint: checkpoint,
             },
             thread,
@@ -275,6 +281,46 @@ impl Writer {
         if self.sender.send(Op::Flush(done)).await.is_ok() {
             let _ = answer.await;
         }
+    }
+
+    pub async fn trim_blocks(
+        &self,
+        reader: &Reader,
+        before: Option<u64>,
+        keep: Option<u64>,
+    ) -> Result<usize> {
+        let lease = Arc::new(Arc::clone(&self.block_trimming).lock_owned().await);
+        let mut removed = 0;
+        for rule in [
+            before.map(retention::BlockTrim::Age),
+            keep.map(retention::BlockTrim::Count),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let started = Instant::now();
+            let candidates = reader
+                .read(move |connection| retention::block_candidates(connection, rule))
+                .await?;
+            let elapsed = started.elapsed();
+            if elapsed > SLOW_COMMIT {
+                tracing::info!(
+                    "selected {} block trim candidates in {} ms",
+                    candidates.len(),
+                    elapsed.as_millis()
+                );
+            }
+            if !candidates.is_empty() {
+                removed += self
+                    .call(|done| Op::TrimBlocks {
+                        candidates,
+                        lease: Arc::clone(&lease),
+                        done,
+                    })
+                    .await?;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn queued(&self) -> usize {
@@ -365,6 +411,11 @@ fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // Keep trim selection serialized even if its async caller is cancelled during commit.
+    let trimming = batch.iter().find_map(|op| match op {
+        Op::TrimBlocks { lease, .. } => Some(Arc::clone(lease)),
+        _ => None,
+    });
     let mut kinds = BTreeMap::<&str, usize>::new();
     for op in &batch {
         *kinds.entry(op.kind()).or_default() += 1;
@@ -400,7 +451,7 @@ fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
         tracing::error!("database write of {count} changes failed: {error}");
     }
     // A batch's places go back on commit or rollback, before any reply.
-    drop((accepting, pending_work, telemetry));
+    drop((accepting, pending_work, telemetry, trimming));
     for reply in replies {
         reply(failed.clone());
     }
@@ -680,31 +731,15 @@ fn apply(
                 0,
             )?;
         }
-        Op::TrimBlocks { before, keep, done } => {
-            let mut deleted = Vec::new();
-            if let Some(before) = before {
-                deleted.extend(deleted_hashes(
-                    transaction,
-                    "DELETE FROM blocks WHERE id IN (
-                         SELECT id FROM blocks WHERE found_at < ?1 AND status >= 2 AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id) LIMIT ?2)
-                     RETURNING hash",
-                    int(before.into()),
-                )?);
-            }
-            if let Some(keep) = keep {
-                deleted.extend(deleted_hashes(
-                    transaction,
-                    "DELETE FROM blocks WHERE id IN (
-                         SELECT id FROM blocks WHERE status >= 2 AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id) AND id < (
-                             SELECT id FROM blocks WHERE status >= 2 ORDER BY id DESC LIMIT 1 OFFSET ?1)
-                         LIMIT ?2)
-                     RETURNING hash",
-                    int(keep.saturating_sub(1).into()),
-                )?);
-            }
-            replies.push(answer(done, deleted.len()));
-            rows.removed
-                .extend(deleted.iter().filter_map(|hash| Hash384::from_hex(hash)));
+        Op::RetireWorkers { before, done } => {
+            let more = super::worker_lifetime::retire(transaction, before)?;
+            replies.push(answer(done, more));
+        }
+        Op::TrimBlocks {
+            candidates, done, ..
+        } => {
+            let removed = retention::delete_blocks(transaction, &candidates, &mut rows.removed)?;
+            replies.push(answer(done, removed));
         }
         Op::Setting { key, value } => put_setting(transaction, key, &value)?,
         Op::Shutdown(done) | Op::Flush(done) => replies.push(Box::new(move |_| {
@@ -712,14 +747,6 @@ fn apply(
         })),
     }
     Ok(())
-}
-
-fn deleted_hashes(transaction: &Transaction<'_>, sql: &str, bound: i64) -> Result<Vec<String>> {
-    let mut statement = transaction.prepare_cached(sql)?;
-    let hashes = statement
-        .query_map(params![bound, TRIM_ROWS as i64], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(hashes)
 }
 
 /// The cut height the event stream resumes from only moves forward.

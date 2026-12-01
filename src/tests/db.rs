@@ -304,11 +304,7 @@ async fn closed_blocks_leave_after_their_retention_and_open_ones_stay() {
     credit(&writer, 10, credited, vec![(1, 990)]).await;
     found(&writer, 2).await;
     let deleted = writer
-        .call(|done| Op::TrimBlocks {
-            before: Some(u64::MAX),
-            keep: None,
-            done,
-        })
+        .trim_blocks(&reader, Some(u64::MAX), None)
         .await
         .unwrap();
     assert_eq!(deleted, 1);
@@ -331,18 +327,45 @@ async fn only_the_newest_closed_blocks_stay_and_open_ones_wait_for_their_reward(
     for (cut, id) in ids.iter().enumerate().skip(1) {
         credit(&writer, 10 + cut as u64, *id, vec![(1, 990)]).await;
     }
-    let deleted = writer
-        .call(|done| Op::TrimBlocks {
-            before: None,
-            keep: Some(2),
-            done,
-        })
-        .await
-        .unwrap();
+    let deleted = writer.trim_blocks(&reader, None, Some(2)).await.unwrap();
     assert_eq!(deleted, 2);
     for (marker, kept) in [(1_u8, true), (2, false), (3, false), (4, true), (5, true)] {
         let hash = format!("{marker:02x}").repeat(48);
         let detail = reader.block(&hash).await.unwrap();
+        assert_eq!(detail.is_some(), kept, "block {marker}");
+    }
+    remove(&path);
+}
+
+#[tokio::test]
+async fn count_retention_uses_the_closed_list_after_age_retirement() {
+    let (writer, reader, path) = open_temp();
+    setup(&writer).await;
+    for (marker, at) in [(1, 1), (2, 20), (3, 21), (4, 22), (5, 2)] {
+        let id = writer
+            .call(|done| Op::BlockFound {
+                block: NewBlock {
+                    found_at: at,
+                    ..block(marker, Mode::Pplns)
+                },
+                done,
+            })
+            .await
+            .unwrap();
+        credit(&writer, 10 + u64::from(marker), id, vec![(1, 990)]).await;
+    }
+    assert_eq!(
+        writer
+            .trim_blocks(&reader, Some(10), Some(2))
+            .await
+            .unwrap(),
+        3
+    );
+    for (marker, kept) in [(1_u8, false), (2, false), (3, true), (4, true), (5, false)] {
+        let detail = reader
+            .block(&format!("{marker:02x}").repeat(48))
+            .await
+            .unwrap();
         assert_eq!(detail.is_some(), kept, "block {marker}");
     }
     remove(&path);

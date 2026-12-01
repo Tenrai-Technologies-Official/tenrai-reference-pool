@@ -2,6 +2,61 @@ use super::*;
 use crate::db::{self, Op, READERS};
 
 #[test]
+fn checkpoint_truncates_only_after_backfilling_and_releasing_readers() {
+    let path = crate::test_support::temp_path("checkpoint-active-reader").with_extension("sqlite");
+    let writer = db::connect(&path, false).unwrap();
+    let checkpoint = db::connect(&path, false).unwrap();
+    checkpoint.busy_timeout(Duration::ZERO).unwrap();
+    let reader = db::connect(&path, true).unwrap();
+    let page_bytes = writer
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE work (id INTEGER PRIMARY KEY, payload BLOB);
+             INSERT INTO work VALUES(1,zeroblob(8192));",
+        )
+        .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(
+        reader
+            .query_row("SELECT COUNT(*) FROM work", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+    writer
+        .execute("INSERT INTO work VALUES(2,zeroblob(8192))", [])
+        .unwrap();
+
+    let (_, frames, copied) =
+        checkpoint_status(&checkpoint, "PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert!(frames > copied);
+    assert!(!checkpoint_once(&checkpoint, page_bytes, 0).unwrap());
+
+    reader.execute_batch("ROLLBACK; BEGIN").unwrap();
+    assert_eq!(
+        reader
+            .query_row("SELECT COUNT(*) FROM work", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        2
+    );
+    let (_, frames, copied) =
+        checkpoint_status(&checkpoint, "PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(frames, copied);
+    assert!(frames > 0);
+    assert!(!checkpoint_once(&checkpoint, page_bytes, 0).unwrap());
+
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert!(checkpoint_once(&checkpoint, page_bytes, 0).unwrap());
+    assert_eq!(
+        checkpoint_status(&checkpoint, "PRAGMA wal_checkpoint(PASSIVE)").unwrap(),
+        (false, 0, 0)
+    );
+    drop((reader, checkpoint, writer));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn checkpoint_worker_and_connection_are_physically_drained_by_the_last_owner() {
     let connection = Connection::open_in_memory().unwrap();
     let owner = Owner::start(connection, None).unwrap();

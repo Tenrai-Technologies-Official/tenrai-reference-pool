@@ -14,8 +14,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
 
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 const RATES_EVERY: Duration = Duration::from_secs(30);
-const PRUNE_EVERY: Duration = Duration::from_secs(600);
+const WORK_PRUNE_EVERY: Duration = Duration::from_secs(30);
+const WORK_PRUNE_PAUSE: Duration = Duration::from_millis(100);
+const BLOCK_TRIM_EVERY: Duration = Duration::from_secs(600);
 const TRIM_PAUSE: Duration = Duration::from_secs(1);
+const RETENTION_MARGIN_MILLIS: u64 = 600_000;
 /// Hashrate history kept for the charts.
 const HISTORY_KEPT: u64 = 2 * 86_400_000;
 /// The share log keeps this many windows of work, in case the difficulty climbs.
@@ -77,12 +80,25 @@ pub fn start(hub: Arc<Hub>, node: NodeClient) -> Vec<tokio::task::JoinHandle<()>
             }
         }
     }));
+    let history = Arc::clone(&hub);
+    jobs.push(crate::lifecycle::spawn(
+        history.shutdown.clone(),
+        async move {
+            let mut ticker = interval(WORK_PRUNE_EVERY);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                prune_work_history(&history).await;
+            }
+        },
+    ));
     jobs.push(crate::lifecycle::spawn(hub.shutdown.clone(), async move {
-        let mut ticker = interval(PRUNE_EVERY);
+        let mut ticker = interval_at(Instant::now() + WORK_PRUNE_EVERY / 2, BLOCK_TRIM_EVERY);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            prune(&hub).await;
+            retire_workers(&hub).await;
+            trim_saved_blocks(&hub).await;
         }
     }));
     jobs
@@ -122,7 +138,15 @@ fn trim(hub: &Hub) {
     }
 }
 
-async fn prune(hub: &Hub) {
+fn receipt_cutoff(now: u64, lookback: u64) -> u64 {
+    now.saturating_sub(
+        lookback
+            .max(86_400_000)
+            .saturating_add(RETENTION_MARGIN_MILLIS),
+    )
+}
+
+async fn prune_work_history(hub: &Hub) {
     let now = now_millis();
     let lookback = u64::try_from(hub.config.pplns.lookback.as_millis()).unwrap_or(u64::MAX);
     let before = |kept: std::time::Duration| {
@@ -132,18 +156,17 @@ async fn prune(hub: &Hub) {
         let more = hub
             .writer
             .call(|done| Op::PruneAccepted {
-                shares_before: now.saturating_sub(lookback.saturating_add(600_000)),
+                shares_before: now.saturating_sub(lookback.saturating_add(RETENTION_MARGIN_MILLIS)),
                 hashrate_before: now.saturating_sub(HISTORY_KEPT) / HISTORY_BUCKET,
                 splits_before: before(hub.config.keep_block_splits),
                 sources_before: now.saturating_sub(7 * 86_400_000),
-                receipts_before: now
-                    .saturating_sub(lookback.max(86_400_000).saturating_add(600_000)),
+                receipts_before: receipt_cutoff(now, lookback),
                 height: *hub.heights.borrow(),
                 done,
             })
             .await;
         match more {
-            Ok(true) => tokio::time::sleep(Duration::from_millis(10)).await,
+            Ok(true) => tokio::time::sleep(WORK_PRUNE_PAUSE).await,
             Ok(false) => break,
             Err(error) => {
                 tracing::warn!("cannot prune accepted-work history: {error:#}");
@@ -151,7 +174,33 @@ async fn prune(hub: &Hub) {
             }
         }
     }
-    let blocks_before = hub.config.keep_blocks.map(before);
+}
+
+async fn retire_workers(hub: &Hub) {
+    let lookback = u64::try_from(hub.config.pplns.lookback.as_millis()).unwrap_or(u64::MAX);
+    let before = receipt_cutoff(now_millis(), lookback);
+    loop {
+        let more = hub
+            .writer
+            .call(|done| Op::RetireWorkers { before, done })
+            .await;
+        match more {
+            Ok(true) => tokio::time::sleep(WORK_PRUNE_PAUSE).await,
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!("cannot retire workers: {error:#}");
+                break;
+            }
+        }
+    }
+}
+
+async fn trim_saved_blocks(hub: &Hub) {
+    let now = now_millis();
+    let blocks_before = hub
+        .config
+        .keep_blocks
+        .map(|kept| now.saturating_sub(u64::try_from(kept.as_millis()).unwrap_or(u64::MAX)));
     let keep = hub.config.keep_blocks_max;
     if blocks_before.is_none() && keep.is_none() {
         return;
@@ -159,11 +208,7 @@ async fn prune(hub: &Hub) {
     loop {
         let trimmed = hub
             .writer
-            .call(|done| Op::TrimBlocks {
-                before: blocks_before,
-                keep,
-                done,
-            })
+            .trim_blocks(&hub.reader, blocks_before, keep)
             .await;
         match trimmed {
             Ok(rows) if rows >= TRIM_ROWS => tokio::time::sleep(TRIM_PAUSE).await,

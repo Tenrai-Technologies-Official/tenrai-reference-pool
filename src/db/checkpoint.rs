@@ -31,6 +31,7 @@ impl Owner {
         connection: Connection,
         process_owner: Option<Arc<super::process_owner::ProcessOwner>>,
     ) -> Result<Arc<Self>> {
+        connection.busy_timeout(Duration::ZERO)?;
         let stop = Arc::new(Stop {
             requested: Mutex::new(false),
             wake: Condvar::new(),
@@ -85,17 +86,7 @@ fn checkpoint(connection: Connection, stop: Arc<Stop>) {
         }
         drop(requested);
         let started = Instant::now();
-        let passive = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-            row.get::<_, i64>(1)
-        });
-        let done = match passive {
-            Ok(frames) if frames.saturating_mul(page_bytes) > WAL_LIMIT_BYTES => connection
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-                .map(|()| true),
-            Ok(_) => Ok(false),
-            Err(error) => Err(error),
-        };
-        match done {
+        match checkpoint_once(&connection, page_bytes, WAL_LIMIT_BYTES) {
             Ok(truncated) if truncated || started.elapsed() > Duration::from_secs(2) => {
                 tracing::debug!(
                     "database checkpoint{} took {} ms",
@@ -107,6 +98,23 @@ fn checkpoint(connection: Connection, stop: Arc<Stop>) {
             Err(error) => tracing::warn!("database checkpoint failed: {error}"),
         }
     }
+}
+
+fn checkpoint_once(
+    connection: &Connection,
+    page_bytes: i64,
+    wal_limit: i64,
+) -> rusqlite::Result<bool> {
+    let (busy, frames, copied) = checkpoint_status(connection, "PRAGMA wal_checkpoint(PASSIVE)")?;
+    if busy || frames != copied || frames.saturating_mul(page_bytes) <= wal_limit {
+        return Ok(false);
+    }
+    let (busy, frames, copied) = checkpoint_status(connection, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(!busy && frames == 0 && copied == 0)
+}
+
+fn checkpoint_status(connection: &Connection, sql: &str) -> rusqlite::Result<(bool, i64, i64)> {
+    connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
 }
 
 #[cfg(test)]

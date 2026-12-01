@@ -83,6 +83,7 @@ impl Op {
             | Self::PayoutNeverSigned { .. }
             | Self::PayoutClosed { .. } => "payout",
             Self::PruneAccepted { .. } => "bounded prune",
+            Self::RetireWorkers { .. } => "worker retirement",
             Self::Prune { .. } => "prune",
             Self::TrimBlocks { .. } => "trim",
             Self::Setting { .. } => "setting",
