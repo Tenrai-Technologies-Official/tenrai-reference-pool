@@ -70,11 +70,15 @@ async fn without_room_shares_are_checked_light_and_the_dataset_follows() {
 
 #[tokio::test]
 async fn a_prefetched_cache_is_upgraded_once_when_memory_returns() {
-    static FREE: AtomicU64 = AtomicU64::new(64 << 20);
+    static FREE: AtomicU64 = AtomicU64::new(u64::MAX);
     let hashers = hashers(TenQMode::Full, || Some(FREE.load(Ordering::Relaxed)));
-    let current = hashers.ensure(0).await.unwrap();
+    hashers.ensure(0).await.unwrap();
+    hashers.advance(0);
+    settled(&hashers).await;
+    let current = hashers.get(0).unwrap();
     assert!(current.is_full());
 
+    FREE.store(64 << 20, Ordering::Relaxed);
     let start = epoch_start(1);
     hashers.advance(start - 4);
     settled(&hashers).await;
@@ -157,10 +161,12 @@ async fn node_heights_do_not_prepare_tables_before_a_checked_template() {
     assert!(!background_started, "heights alone must not start a build");
     assert!(hashers.epochs().is_empty());
 
-    assert!(hashers.ensure(0).await.unwrap().is_full());
+    assert!(!hashers.ensure(0).await.unwrap().is_full());
     hashers.advance(height);
     settled(&hashers).await;
     assert!(hashers.get(0).unwrap().is_full());
+    hashers.advance(height);
+    settled(&hashers).await;
     assert!(hashers.get(1).unwrap().is_full());
 }
 
@@ -170,6 +176,7 @@ async fn the_next_epoch_is_built_ahead_when_memory_allows() {
     hashers.ensure(0).await.unwrap();
     hashers.advance(epoch_start(1) - PREFETCH_HEIGHTS - 2);
     settled(&hashers).await;
+    assert!(hashers.get(0).unwrap().is_full());
     assert!(hashers.get(1).is_none());
 
     hashers.advance(epoch_start(1) - PREFETCH_HEIGHTS - 1);

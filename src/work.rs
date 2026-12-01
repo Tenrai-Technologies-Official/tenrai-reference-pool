@@ -644,7 +644,7 @@ impl Hashers {
         self.ready.lock().ok()?.get(&epoch).cloned()
     }
 
-    /// Use the cache until a full dataset is available.
+    /// Loads the epoch's light cache on demand.
     pub async fn ensure(&self, epoch: u32) -> Result<Arc<Hasher>> {
         self.lifetime.ensure_open()?;
         if let Some(hasher) = self.get(epoch) {
@@ -654,11 +654,7 @@ impl Hashers {
         if let Some(hasher) = self.get(epoch) {
             return Ok(hasher);
         }
-        let spare = (self.mode == TenQMode::Full).then_some(0);
-        let (hasher, missing) = self.build(epoch, spare, None).await?;
-        if let Some(missing) = missing {
-            self.report(epoch, false, &missing);
-        }
+        let (hasher, _) = self.build(epoch, None, None).await?;
         self.lifetime.ensure_open()?;
         Ok(self.keep(hasher))
     }
@@ -830,9 +826,7 @@ impl Hashers {
             .await?;
         match missing {
             Some(missing) => {
-                if ahead {
-                    self.report(epoch, true, &missing);
-                }
+                self.report(epoch, ahead, &missing);
                 if reuse_cache {
                     return Ok(());
                 }

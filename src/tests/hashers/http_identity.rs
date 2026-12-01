@@ -1,4 +1,5 @@
 use super::*;
+use crate::pow::template::preimage;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicU32;
@@ -87,11 +88,19 @@ async fn http_work_identity_is_checked_before_tables_and_enables_prefetch() {
 
     revision.store(tenq::SPEC_REVISION, Ordering::SeqCst);
     let work = source.fetch(0).await.unwrap();
-    settled(&hashers).await;
     assert_eq!(work.template.height(), height);
-    assert!(work.hasher.is_full());
-    assert!(hashers.get(0).unwrap().is_full());
-    assert!(hashers.get(1).unwrap().is_full());
+    assert!(!work.hasher.is_full());
+    let input = preimage(&work.template.header(&[0; 32], &[1; 32]));
+    let light = work.hasher.evaluate(&input).unwrap();
+    settled(&hashers).await;
+    let warmed = source.fetch(0).await.unwrap();
+    assert!(warmed.hasher.is_full());
+    assert_eq!(Some(light), warmed.hasher.evaluate(&input));
+    settled(&hashers).await;
+    let next = hashers.get(1).unwrap();
+    assert!(next.is_full());
+    hashers.advance(epoch_start(1) - 1);
+    assert!(Arc::ptr_eq(&next, &hashers.ensure(1).await.unwrap()));
 
     hashers.close().await.unwrap();
     stop.send(()).unwrap();
