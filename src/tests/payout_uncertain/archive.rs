@@ -9,7 +9,9 @@ struct Daemon {
     lose_ack: bool,
     supports_deferral: bool,
     preflight: Option<Preflight>,
-    compounds_open: u64,
+    pending_sends: u64,
+    compounds_open: Option<u64>,
+    executable_compounds_open: Option<u64>,
     calls: Vec<Value>,
 }
 
@@ -40,7 +42,9 @@ async fn serving_archive(
         lose_ack: true,
         supports_deferral: false,
         preflight: None,
-        compounds_open: 0,
+        pending_sends: 0,
+        compounds_open: Some(0),
+        executable_compounds_open: None,
         calls: Vec::new(),
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -57,11 +61,20 @@ async fn serving_archive(
             let response = {
                 let mut daemon = server_state.lock().unwrap();
                 let result = match request["method"].as_str().unwrap() {
-                    "status" => Some(Ok(json!({"network":"development","chain_id":daemon.chain,
-                        "live":true,"outputs":9,"pending_sends":0,"pending_compounds":daemon.compounds_open,
-                        "durable_request_ids":true,
-                        "request_archive_id":daemon.archive,"account":daemon.account,
-                        "send_many_preflight_deferral":daemon.supports_deferral}))),
+                    "status" => {
+                        let mut status = json!({"network":"development","chain_id":daemon.chain,
+                            "live":true,"outputs":9,"pending_sends":daemon.pending_sends,
+                            "durable_request_ids":true,
+                            "request_archive_id":daemon.archive,"account":daemon.account,
+                            "send_many_preflight_deferral":daemon.supports_deferral});
+                        if let Some(open) = daemon.compounds_open {
+                            status["pending_compounds"] = json!(open);
+                        }
+                        if let Some(open) = daemon.executable_compounds_open {
+                            status["pending_executable_compounds"] = json!(open);
+                        }
+                        Some(Ok(status))
+                    }
                     "compound" => Some(Ok(json!({"transactions":[{}]}))),
                     "send_many" => {
                         let parameters = &request["params"];
@@ -199,6 +212,52 @@ async fn compaction_deferral_keeps_the_reservation_and_retries_the_original() {
     assert_safe_deferral_retry("compound_needed").await;
 }
 
+#[tokio::test]
+async fn compound_throttle_counts_executable_transactions_with_legacy_fallback() {
+    let path = test_support::temp_path("pool-compound-limit").with_extension("sqlite");
+    let journal = test_support::temp_path("daemon-compound-limit").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    let (payouts, writer) = service(&path, base, true).await;
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+
+    for (sends, compounds, executable, starts_wave) in [
+        (2, Some(2), Some(1), false),
+        (2, Some(2), Some(0), true),
+        (2, Some(1), None, false),
+        (2, Some(0), None, true),
+        (1, None, None, false),
+        (0, None, None, true),
+    ] {
+        {
+            let mut state = daemon.lock().unwrap();
+            state.pending_sends = sends;
+            state.compounds_open = compounds;
+            state.executable_compounds_open = executable;
+            state.calls.clear();
+        }
+        payouts.compound().await;
+        let state = daemon.lock().unwrap();
+        let expected = if starts_wave {
+            vec!["status", "compound"]
+        } else {
+            vec!["status"]
+        };
+        let methods: Vec<_> = state
+            .calls
+            .iter()
+            .map(|call| call["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(methods, expected);
+    }
+
+    assert_reserved(&payouts, id, &request_id).await;
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+}
+
 async fn assert_safe_deferral_retry(reason: &'static str) {
     let path = test_support::temp_path("pool-deferred").with_extension("sqlite");
     let journal = test_support::temp_path("daemon-deferred").with_extension("sqlite");
@@ -207,7 +266,8 @@ async fn assert_safe_deferral_retry(reason: &'static str) {
         let mut state = daemon.lock().unwrap();
         state.supports_deferral = true;
         state.preflight = Some(Preflight::Valid(reason));
-        state.compounds_open = 1;
+        state.pending_sends = 1;
+        state.compounds_open = Some(1);
     }
     let (mut payouts, writer) = service(&path, base.clone(), true).await;
     payouts.settings.compound_above = 64;
@@ -229,7 +289,7 @@ async fn assert_safe_deferral_retry(reason: &'static str) {
             .iter()
             .any(|call| call["method"] == "compound")
     );
-    daemon.lock().unwrap().compounds_open = 0;
+    daemon.lock().unwrap().compounds_open = Some(0);
     payouts.compound().await;
     payouts.compound().await;
     let compounds = daemon

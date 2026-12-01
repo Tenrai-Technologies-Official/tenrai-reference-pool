@@ -642,7 +642,10 @@ impl Payouts {
             }
         };
         let outputs = status.outputs;
-        let open = status.pending_compounds.unwrap_or(status.pending_sends);
+        let open = status
+            .pending_executable_compounds
+            .or(status.pending_compounds)
+            .unwrap_or(status.pending_sends);
         let requested = self
             .unresolved
             .lock()

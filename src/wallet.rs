@@ -96,6 +96,8 @@ pub struct Status {
     /// Older daemons include compounds in the combined pending count.
     #[serde(default)]
     pub pending_compounds: Option<u64>,
+    #[serde(default)]
+    pub pending_executable_compounds: Option<u64>,
 }
 
 /// Daemon archive, account and chain binding from fresh status.
