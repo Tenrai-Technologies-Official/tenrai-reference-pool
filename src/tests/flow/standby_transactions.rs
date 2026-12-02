@@ -70,7 +70,7 @@ async fn prepare(rig: &Rig) -> (Client, VecDeque<Value>) {
         client.call("mining.enable_standby", json!([6])).await["result"],
         true
     );
-    client.mine_block(0).await;
+    client.submit_block().await;
     let mut jobs = loop {
         let message = client.read().await;
         if message["method"] == "mining.notify" {

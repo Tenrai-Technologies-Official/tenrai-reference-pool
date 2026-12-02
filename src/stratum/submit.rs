@@ -144,6 +144,8 @@ where
                     }
                 } else if retired {
                     self.fill().await?;
+                } else if !accepted.block && receipt.fresh && !retargeted {
+                    self.prefetch_after_share(&accepted.job);
                 }
             }
             Err(reason) => {

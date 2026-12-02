@@ -265,7 +265,7 @@ async fn opted_in_pair(rig: &Rig) -> (Client, Value, Value) {
         client.call("mining.enable_standby", json!([])).await["result"],
         true
     );
-    client.mine_block(0).await;
+    client.submit_block().await;
     loop {
         let notice = client.read().await;
         if notice["method"] == "mining.standby" {
@@ -283,6 +283,72 @@ async fn opted_in_pair(rig: &Rig) -> (Client, Value, Value) {
             return (client, active, standby);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_share_starts_prefetch_before_the_first_block() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([1])).await["result"],
+        true
+    );
+    let active = client.job.clone().unwrap();
+    let nonce = client.share_nonce();
+    let started = Instant::now();
+    assert_eq!(
+        client
+            .call(
+                "mining.submit",
+                json!(["rig", active["job_id"], hex::encode(nonce)])
+            )
+            .await["result"],
+        true,
+    );
+    let offer = tokio::time::timeout(Duration::from_secs(5), client.read())
+        .await
+        .unwrap();
+    assert_eq!(offer["method"], "mining.standby");
+    assert_eq!(offer["params"]["replaces"], active["job_id"]);
+    assert_ne!(offer["params"]["job"]["job_id"], active["job_id"]);
+    assert!(rig.node.candidates().is_empty());
+    println!("first share to standby offer: {:.2?}", started.elapsed());
+
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (nonce, block) = client.block_proof(&active, 0);
+    let submission = json!({
+        "id": 4001,
+        "method": "mining.submit",
+        "params": ["rig", active["job_id"], hex::encode(nonce)]
+    })
+    .to_string()
+        + "\n";
+    client
+        .writer
+        .write_all(submission.as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
+            .await
+            .is_err()
+    );
+    assert!(!rig.node.candidates().contains(&block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+
+    let accepted = client.read().await;
+    assert_eq!(accepted["id"], 4001);
+    assert_eq!(accepted["result"], true, "{accepted}");
+    let promoted = client.read().await;
+    assert_eq!(promoted["method"], "mining.notify");
+    assert_eq!(promoted["params"], offer["params"]["job"]);
+
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -412,7 +478,7 @@ async fn wide_standby_is_offered_during_the_predecessor_write_without_admitting_
     let (requested, request) = oneshot::channel();
     let (release, paused) = oneshot::channel();
     rig.node.chain.lock().unwrap().next_empty_template = Some((requested, paused));
-    client.mine_block(0).await;
+    client.submit_block().await;
     let active = loop {
         let row = client.read().await;
         if row["method"] == "mining.notify" {
@@ -515,7 +581,7 @@ async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor(
     );
     let changed = client.call("mining.enable_standby", json!([3])).await;
     assert_eq!(changed["error"][0], RejectReason::Unsupported.code());
-    client.mine_block(0).await;
+    client.submit_block().await;
 
     let mut jobs = Vec::<Value>::new();
     while jobs.len() < 7 {

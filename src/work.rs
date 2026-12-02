@@ -35,6 +35,7 @@ const PREVIOUS_EPOCH_HEIGHTS: u64 = 64;
 const SPARE_MEMORY_BYTES: u64 = 512 << 20;
 const DATASET_RETRY: Duration = Duration::from_secs(60);
 const MAX_TRANSACTIONS: usize = 64;
+const MAX_ACTIVE_LEASES_BEFORE_STANDBY: u8 = 3;
 const LEASE_PROBE_TIMEOUT: Duration = Duration::from_millis(60);
 const LEASE_PROBE_SPACING: Duration = Duration::from_millis(125);
 const MAX_OPTIONAL_LEASES: usize = 32;
@@ -154,6 +155,7 @@ impl WorkSource {
             filler: Arc::clone(&filler),
             filler_due: true,
             optional_leases: OptionalLeases::default(),
+            active_leases_since_empty: 0,
         };
         let control = SourceControl::start(source, receiver, block_rate);
         Self {
@@ -257,6 +259,7 @@ struct Source {
     filler: Filler,
     filler_due: bool,
     optional_leases: OptionalLeases,
+    active_leases_since_empty: u8,
 }
 
 impl Source {
@@ -281,6 +284,7 @@ impl Source {
                     drop(heights.borrow_and_update());
                     self.shared = None;
                     self.filler_due = true;
+                    self.active_leases_since_empty = 0;
                 }
                 _ = ticker.tick(), if !self.pending.is_empty() || self.filler_due => {
                     if !self.pending.is_empty() {
@@ -333,6 +337,13 @@ impl Source {
             return;
         }
         let active = self.pending.iter().any(|request| request.standby.is_none());
+        let standby = self.pending.iter().any(|request| request.standby.is_some());
+        if !standby {
+            self.active_leases_since_empty = 0;
+        }
+        let reserve_for_standby =
+            active && standby && self.active_leases_since_empty >= MAX_ACTIVE_LEASES_BEFORE_STANDBY;
+        let request_transactions = active && !reserve_for_standby;
         if !active
             && !self.filler_due
             && self.retry_at.is_none()
@@ -342,7 +353,14 @@ impl Source {
             *probe = Some(started);
             return;
         }
-        match self.fetch(if active { MAX_TRANSACTIONS } else { 0 }).await {
+        match self
+            .fetch(if request_transactions {
+                MAX_TRANSACTIONS
+            } else {
+                0
+            })
+            .await
+        {
             Ok(work) => {
                 self.retry_at = None;
                 if let Some(failed) = self.outage.recovered() {
@@ -355,6 +373,7 @@ impl Source {
                     network.work_at = Some(crate::db::now_millis());
                 });
                 if work.template.transactions == 0 {
+                    self.active_leases_since_empty = 0;
                     for _ in 0..self.pending.len() {
                         let Some(request) = self.pending.pop_front() else {
                             break;
@@ -362,7 +381,9 @@ impl Source {
                         if request.reply.is_closed() {
                             continue;
                         }
-                        if request.accepts(&work) {
+                        if (!reserve_for_standby || request.standby.is_some())
+                            && request.accepts(&work)
+                        {
                             let _ = request.reply.send(Ok(Arc::clone(&work)));
                         } else {
                             self.pending.push_back(request);
@@ -372,7 +393,7 @@ impl Source {
                     self.shared = Some(SharedEmpty {
                         work,
                         height,
-                        requested_transactions: active,
+                        requested_transactions: request_transactions,
                     });
                 } else if let Some(index) = self
                     .pending
@@ -380,7 +401,11 @@ impl Source {
                     .position(|request| !request.reply.is_closed() && request.accepts(&work))
                     && let Some(request) = self.pending.remove(index)
                 {
-                    let _ = request.reply.send(Ok(work));
+                    let delivered = request.reply.send(Ok(work)).is_ok();
+                    self.active_leases_since_empty = self
+                        .active_leases_since_empty
+                        .saturating_add(u8::from(delivered && standby))
+                        .min(MAX_ACTIVE_LEASES_BEFORE_STANDBY);
                 }
             }
             Err(error) => {
@@ -510,6 +535,9 @@ impl Source {
             .await
             .context("template request failed")?;
         let template = Template::parse(response, self.chain_id, &self.payout.1)?;
+        if template.transactions as usize > max_transactions {
+            return Err(anyhow!("node returned more transactions than requested"));
+        }
         let hasher = self.hashers.ensure(template.epoch).await?;
         self.hashers.advance(template.height());
         tracing::debug!(

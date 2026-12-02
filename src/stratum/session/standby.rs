@@ -122,6 +122,18 @@ where
         }
     }
 
+    pub(in crate::stratum) fn prefetch_after_share(&mut self, job: &Job) {
+        if self.standby.window > 0
+            && !self.standby.armed
+            && self.current_job == Some(job.id)
+            && job.work.template.registration_height == self.hub.registration_height()
+        {
+            self.standby.armed = true;
+            self.standby.track(&job.work);
+            self.request_standby();
+        }
+    }
+
     fn transaction_standby_enabled(&self) -> bool {
         self.standby.window >= 3 && self.mode == Mode::Pplns && matches!(&self.wire, Wire::V1(_))
     }

@@ -563,6 +563,18 @@ impl Client {
         block_proof(job, &self.prefix, start)
     }
 
+    async fn submit_block(&mut self) {
+        let job = self.job.as_ref().unwrap();
+        let (nonce, _) = self.block_proof(job, 0);
+        let answer = self
+            .call(
+                "mining.submit",
+                json!(["rig", job["job_id"], hex::encode(nonce)]),
+            )
+            .await;
+        assert_eq!(answer["result"], true, "{answer}");
+    }
+
     /// Submits shares of the current job until one is a block; returns the block's ID.
     async fn mine_block(&mut self, start: u64) -> Hash384 {
         let hasher = hasher();

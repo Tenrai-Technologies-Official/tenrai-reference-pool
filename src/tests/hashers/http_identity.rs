@@ -2,7 +2,7 @@ use super::*;
 use crate::pow::template::preimage;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 fn document(revision: u32, registration_height: u64) -> Value {
     let response = crate::test_support::response(
@@ -26,6 +26,33 @@ fn document(revision: u32, registration_height: u64) -> Value {
         "reward_lock": response.reward_lock,
         "body_hex": response.body_hex,
     })
+}
+
+fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
+    let (heights, _) = watch::channel(height);
+    Source {
+        node,
+        payout: (
+            crate::test_support::address(1),
+            crate::test_support::lock(1),
+        ),
+        chain_id: CHAIN,
+        hashers,
+        heights,
+        stats: Arc::new(Stats::new(
+            Default::default(),
+            [0, 0],
+            crate::day::Day::default(),
+        )),
+        pending: VecDeque::new(),
+        shared: None,
+        outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
+        retry_at: None,
+        filler: Filler::default(),
+        filler_due: true,
+        optional_leases: OptionalLeases::default(),
+        active_leases_since_empty: 0,
+    }
 }
 
 #[tokio::test]
@@ -55,29 +82,7 @@ async fn http_work_identity_is_checked_before_tables_and_enables_prefetch() {
     });
     let node = NodeClient::new(url.clone(), url).unwrap();
     let hashers = hashers(TenQMode::Full, || None);
-    let (heights, _) = watch::channel(height);
-    let source = Source {
-        node,
-        payout: (
-            crate::test_support::address(1),
-            crate::test_support::lock(1),
-        ),
-        chain_id: CHAIN,
-        hashers: Arc::clone(&hashers),
-        heights,
-        stats: Arc::new(Stats::new(
-            Default::default(),
-            [0, 0],
-            crate::day::Day::default(),
-        )),
-        pending: VecDeque::new(),
-        shared: None,
-        outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
-        retry_at: None,
-        filler: Filler::default(),
-        filler_due: true,
-        optional_leases: OptionalLeases::default(),
-    };
+    let source = source(node, Arc::clone(&hashers), height);
 
     let Err(error) = source.fetch(0).await else {
         panic!("previous-revision HTTP work must be rejected");
@@ -102,6 +107,110 @@ async fn http_work_identity_is_checked_before_tables_and_enables_prefetch() {
     hashers.advance(epoch_start(1) - 1);
     assert!(Arc::ptr_eq(&next, &hashers.ensure(1).await.unwrap()));
 
+    hashers.close().await.unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn continuous_transaction_requests_leave_a_slot_for_standby() {
+    let height = 5;
+    let fixture = document(tenq::SPEC_REVISION, height + 1);
+    let work_ref = Hash384::from_hex(fixture["work_ref"].as_str().unwrap()).unwrap();
+    let issued = Hash384::from_hex(fixture["job_id"].as_str().unwrap()).unwrap();
+    let surplus = Arc::new(AtomicBool::new(true));
+    let served_surplus = Arc::clone(&surplus);
+    let router = Router::new().route(
+        "/v1/mining/templates",
+        post(move |Json(request): Json<Value>| {
+            let mut answer = fixture.clone();
+            let surplus = served_surplus.load(Ordering::SeqCst);
+            async move {
+                if request["max_transactions"].as_u64().unwrap() > 0 || surplus {
+                    answer["body_hex"] = json!("0000000001ff");
+                    answer["payload_length"] = json!(6);
+                } else {
+                    answer["job_id"] = json!(Hash384([17; 48]).to_hex());
+                }
+                Json(answer)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap())
+        .parse::<url::Url>()
+        .unwrap();
+    let (stop, stopping) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopping.await;
+            })
+            .await
+            .unwrap();
+    });
+    let hashers = hashers(TenQMode::Light, || None);
+    hashers.ensure(0).await.unwrap();
+    let mut source = source(
+        NodeClient::new(url.clone(), url).unwrap(),
+        Arc::clone(&hashers),
+        height,
+    );
+    let Err(error) = source.fetch(0).await else {
+        panic!("a zero-transaction request may only return empty work");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("more transactions than requested")
+    );
+    surplus.store(false, Ordering::SeqCst);
+    let standby = StandbyRequest {
+        work_ref,
+        height,
+        after: Instant::now(),
+        epoch: 0,
+        target: [0xff; 32],
+        with_transactions: false,
+    };
+    let mut enqueue = |standby: Option<StandbyRequest>| {
+        let (reply, receive) = oneshot::channel();
+        source.pending.push_back(Request {
+            reply,
+            excluded: [None, None],
+            issued: standby.map_or_else(BTreeSet::new, |_| BTreeSet::from([issued])),
+            standby,
+        });
+        receive
+    };
+    let mut standby = enqueue(Some(standby));
+    let mut active = (0..5).map(|_| enqueue(None)).collect::<Vec<_>>();
+    let mut probe = None;
+    for receiver in active.iter_mut().take(3) {
+        source.serve(&mut probe).await;
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().template.transactions,
+            1
+        );
+        assert!(matches!(
+            standby.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    source.serve(&mut probe).await;
+    assert_eq!(
+        standby.try_recv().unwrap().unwrap().template.transactions,
+        0
+    );
+    assert!(matches!(
+        active[3].try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    source.serve(&mut probe).await;
+    assert_eq!(
+        active[3].try_recv().unwrap().unwrap().template.transactions,
+        1
+    );
     hashers.close().await.unwrap();
     stop.send(()).unwrap();
     server.await.unwrap();
