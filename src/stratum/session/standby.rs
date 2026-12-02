@@ -122,7 +122,7 @@ where
         }
     }
 
-    pub(in crate::stratum) fn prefetch_after_share(&mut self, job: &Job) {
+    pub(in crate::stratum) fn arm_standby(&mut self, job: &Job) {
         if self.standby.window > 0
             && !self.standby.armed
             && self.current_job == Some(job.id)
@@ -141,17 +141,23 @@ where
     pub(in crate::stratum) fn refill_while_recording(
         &mut self,
         job: &Job,
+        block: bool,
         retargeted: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         if self.standby.window <= 1
             || retargeted
             || self.current_job != Some(job.id)
             || job.work.template.registration_height != self.hub.registration_height()
         {
-            return false;
+            return (false, false);
         }
-        self.request_standby();
-        self.standby.pending.is_some()
+        let armed_for_block = block && !self.standby.armed;
+        if armed_for_block {
+            self.arm_standby(job);
+        } else {
+            self.request_standby();
+        }
+        (self.standby.pending.is_some(), armed_for_block)
     }
 
     pub(in crate::stratum) async fn record_with_standby(

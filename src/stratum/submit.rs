@@ -63,7 +63,8 @@ where
                         .window_work(template.network_difficulty()),
                     fee_bps: self.hub.config.fees.bps(key.mode),
                 });
-                let refill = self.refill_while_recording(&accepted.job, retargeted);
+                let (refill, armed_for_block) =
+                    self.refill_while_recording(&accepted.job, accepted.block, retargeted);
                 let delivered = if accepted.block && !refill {
                     self.take_delivered_standby(accepted.job.id)
                 } else {
@@ -139,13 +140,13 @@ where
                     .await?;
                 if let Some(notice) = notice {
                     self.send(ServerMessage::Notify(notice)).await?;
-                    if receipt.fresh && !retargeted {
+                    if receipt.fresh && !retargeted && !armed_for_block {
                         self.arm_transaction_standby();
                     }
                 } else if retired {
                     self.fill().await?;
                 } else if !accepted.block && receipt.fresh && !retargeted {
-                    self.prefetch_after_share(&accepted.job);
+                    self.arm_standby(&accepted.job);
                 }
             }
             Err(reason) => {

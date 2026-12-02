@@ -465,7 +465,7 @@ async fn failed_predecessor_commit_does_not_admit_standby() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wide_standby_is_offered_during_the_predecessor_write_without_admitting_the_child() {
+async fn wide_standby_is_offered_during_the_first_block_write_without_admitting_the_child() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);
     let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
@@ -478,17 +478,7 @@ async fn wide_standby_is_offered_during_the_predecessor_write_without_admitting_
     let (requested, request) = oneshot::channel();
     let (release, paused) = oneshot::channel();
     rig.node.chain.lock().unwrap().next_empty_template = Some((requested, paused));
-    client.submit_block().await;
-    let active = loop {
-        let row = client.read().await;
-        if row["method"] == "mining.notify" {
-            break row["params"].clone();
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(2), request)
-        .await
-        .unwrap()
-        .unwrap();
+    let active = client.job.clone().unwrap();
 
     let lock = crate::db::connect(&rig.database, false).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -505,6 +495,10 @@ async fn wide_standby_is_offered_during_the_predecessor_write_without_admitting_
     })
     .await;
 
+    tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap()
+        .unwrap();
     release.send(()).unwrap();
     let offered = tokio::time::timeout(Duration::from_secs(2), client.read())
         .await
@@ -559,7 +553,7 @@ async fn wide_standby_is_offered_during_the_predecessor_write_without_admitting_
     let count: i64 = reader
         .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 2);
     drop(reader);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
@@ -581,16 +575,15 @@ async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor(
     );
     let changed = client.call("mining.enable_standby", json!([3])).await;
     assert_eq!(changed["error"][0], RejectReason::Unsupported.code());
-    client.submit_block().await;
-
-    let mut jobs = Vec::<Value>::new();
+    let mut offered = client.submit_block().await.into_iter();
+    let mut jobs = vec![client.job.clone().unwrap()];
     while jobs.len() < 7 {
-        let row = client.read().await;
+        let row = match offered.next() {
+            Some(row) => row,
+            None => client.read().await,
+        };
         if row["method"] != "mining.standby" {
             continue;
-        }
-        if jobs.is_empty() {
-            jobs.push(client.job.clone().unwrap());
         }
         let next = row["params"]["job"].clone();
         assert_eq!(row["params"]["replaces"], jobs.last().unwrap()["job_id"]);

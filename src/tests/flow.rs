@@ -478,11 +478,16 @@ impl Client {
         }
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    async fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string() + "\n";
         self.writer.write_all(line.as_bytes()).await.unwrap();
+        id
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params).await;
         loop {
             let message = self.read().await;
             if message["id"] == json!(id) {
@@ -563,16 +568,33 @@ impl Client {
         block_proof(job, &self.prefix, start)
     }
 
-    async fn submit_block(&mut self) {
+    async fn submit_block(&mut self) -> Vec<Value> {
         let job = self.job.as_ref().unwrap();
         let (nonce, _) = self.block_proof(job, 0);
-        let answer = self
-            .call(
+        let id = self
+            .send(
                 "mining.submit",
                 json!(["rig", job["job_id"], hex::encode(nonce)]),
             )
             .await;
-        assert_eq!(answer["result"], true, "{answer}");
+        let mut accepted = false;
+        let mut offers = Vec::new();
+        loop {
+            let message = self.read().await;
+            if message["id"] == id {
+                assert_eq!(message["result"], true, "{message}");
+                accepted = true;
+            } else if message["method"] == "mining.standby" {
+                offers.push(message);
+            } else if message["method"] == "mining.notify" {
+                assert!(accepted, "replacement requires a durable predecessor");
+                let job = &message["params"]["job_id"];
+                return offers
+                    .into_iter()
+                    .skip_while(|offer| &offer["params"]["replaces"] != job)
+                    .collect();
+            }
+        }
     }
 
     /// Submits shares of the current job until one is a block; returns the block's ID.

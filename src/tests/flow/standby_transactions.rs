@@ -70,13 +70,11 @@ async fn prepare(rig: &Rig) -> (Client, VecDeque<Value>) {
         client.call("mining.enable_standby", json!([6])).await["result"],
         true
     );
-    client.submit_block().await;
-    let mut jobs = loop {
-        let message = client.read().await;
-        if message["method"] == "mining.notify" {
-            break VecDeque::from([message["params"].clone()]);
-        }
-    };
+    let offered = client.submit_block().await;
+    let mut jobs = VecDeque::from([client.job.clone().unwrap()]);
+    for offer in offered {
+        append(&mut jobs, &offer);
+    }
     fill_window(&mut client, &mut jobs, 7).await;
     (client, jobs)
 }
