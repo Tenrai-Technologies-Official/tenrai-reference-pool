@@ -3,7 +3,10 @@ use crate::{
     config::Mode,
     db::{
         self,
-        accepted::{AcceptanceError, MAX_ACCEPTING, tests::request},
+        accepted::{
+            AcceptanceError, AcceptedWork, FoundWork, MAX_ACCEPTING, pending::WorkLease,
+            tests::request,
+        },
     },
     test_support::temp_path,
 };
@@ -94,6 +97,72 @@ async fn a_bad_intent_in_one_batch_does_not_rollback_other_miners_accepted_work(
     tokio::task::spawn_blocking(move || thread.join().unwrap())
         .await
         .unwrap();
+    remove(&path);
+}
+
+fn claimed_block(writer: &Writer, number: u64) -> (AcceptedWork, Arc<WorkLease>) {
+    let mut work = request(number, Mode::Pplns, "owner");
+    work.found = Some(FoundWork {
+        header: work.header,
+        body_hex: "00".into(),
+        height: 10,
+        window_end: work.window_end,
+        network_difficulty: 16,
+        window_work: 32,
+        fee_bps: 250,
+    });
+    let nonce = work.header[248..280].try_into().unwrap();
+    let lease = writer.claim_work(work.job_id, nonce).unwrap();
+    (work, lease)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_batch_acknowledges_only_a_durable_prefix_and_holds_every_slot() {
+    let path = temp_path("block-batch-prefix").with_extension("sqlite");
+    let (writer, reader, thread) = db::open(&path).unwrap();
+    let lock = db::connect(&path, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let first = claimed_block(&writer, 1);
+    let mut refused = claimed_block(&writer, 2);
+    refused.0.weight = 0;
+    let tail = claimed_block(&writer, 3);
+    let tail_hash = tail.0.fingerprint;
+    let batch = {
+        let writer = writer.clone();
+        tokio::spawn(async move { writer.accept_batch(vec![first, refused, tail]).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while writer.accepting.available_permits() != MAX_ACCEPTING - 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!batch.is_finished());
+    assert_eq!(writer.pending_work(), 3);
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    let replies = batch.await.unwrap().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].id, 1);
+    assert!(replies[0].fresh && replies[0].block.is_some());
+    assert_eq!(writer.pending_work(), 0);
+    assert_eq!(writer.accepting.available_permits(), MAX_ACCEPTING);
+    drop((writer, reader));
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    let reopened = db::connect(&path, true).unwrap();
+    let count: u64 = reopened
+        .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(
+        db::accepted::receipt(&reopened, tail_hash)
+            .unwrap()
+            .is_none()
+    );
+    drop(reopened);
     remove(&path);
 }
 

@@ -561,16 +561,27 @@ async fn wide_standby_is_offered_during_the_first_block_write_without_admitting_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor() {
+    check_native_standby_window(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_standby_batch_commits_ordered_proofs_before_acknowledging() {
+    check_native_standby_window(true).await;
+}
+
+async fn check_native_standby_window(batch: bool) {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);
     let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
     let subscribed = client.login(&format!("{}.rig", address(8))).await;
     assert_eq!(subscribed["standby_v1"], true);
     assert_eq!(subscribed["standby_window"], 6);
+    assert_eq!(subscribed["standby_batch_v1"], true);
     let rejected = client.call("mining.enable_standby", json!([7])).await;
     assert_eq!(rejected["error"][0], RejectReason::Unsupported.code());
+    let enable = if batch { json!([6, true]) } else { json!([6]) };
     assert_eq!(
-        client.call("mining.enable_standby", json!([6])).await["result"],
+        client.call("mining.enable_standby", enable).await["result"],
         true
     );
     let changed = client.call("mining.enable_standby", json!([3])).await;
@@ -591,6 +602,7 @@ async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor(
         assert_eq!(next["registration_height"], jobs[0]["registration_height"]);
         assert_eq!(next["share_target"], jobs[0]["share_target"]);
         assert_eq!(next["single_block"], true);
+        assert_eq!(row["params"]["batchable"].as_bool(), batch.then_some(true));
         jobs.push(next);
     }
     let fetched = rig.node.templates();
@@ -602,12 +614,24 @@ async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor(
     assert_eq!(rig.node.templates(), fetched);
 
     let mut submissions = String::new();
+    let mut group = Vec::new();
     let mut blocks = Vec::new();
     for (index, job) in jobs.iter().enumerate() {
         let (nonce, block) = client.block_proof(job, 0);
         blocks.push(block);
-        submissions.push_str(&json!({"id": 6000 + index, "method": "mining.submit", "params": ["rig", job["job_id"], hex::encode(nonce)]}).to_string());
-        submissions.push('\n');
+        let id = 6000 + index;
+        if batch && index < 6 {
+            group.push(json!([id, job["job_id"], hex::encode(nonce)]));
+            if group.len() == 6 {
+                submissions.push_str(
+                    &json!({"id":6000,"method":"mining.submit_batch","params":group}).to_string(),
+                );
+                submissions.push('\n');
+            }
+        } else {
+            submissions.push_str(&json!({"id":id,"method":"mining.submit","params":["rig",job["job_id"],hex::encode(nonce)]}).to_string());
+            submissions.push('\n');
+        }
     }
     let lock = crate::db::connect(&rig.database, false).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -636,6 +660,16 @@ async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor(
         if let Some(id) = row["id"].as_u64() {
             assert_eq!(id, 6000 + accepted as u64);
             assert_eq!(row["result"], true, "{row}");
+            if batch && accepted == 0 {
+                let reader = crate::db::connect(&rig.database, true).unwrap();
+                let count: i64 = reader
+                    .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+                    .unwrap();
+                assert!(
+                    count >= 7,
+                    "all six proofs are durable before the first reply"
+                );
+            }
             accepted += 1;
         } else if row["method"] == "mining.notify" && confirmed + 1 < jobs.len() {
             confirmed += 1;
@@ -644,14 +678,181 @@ async fn native_standby_window_is_bounded_and_confirms_each_durable_predecessor(
         }
     }
     assert_eq!(confirmed, 6);
+    if batch {
+        let replay =
+            json!({"id":6000,"method":"mining.submit_batch","params":group}).to_string() + "\n";
+        client.writer.write_all(replay.as_bytes()).await.unwrap();
+        for id in 6000..6006 {
+            loop {
+                let reply = client.read().await;
+                if reply["id"] == id {
+                    assert_eq!(reply["result"], true, "{reply}");
+                    break;
+                }
+            }
+        }
+    }
     let read = crate::db::connect(&rig.database, true).unwrap();
     let count: i64 = read
         .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 8);
+    let mut statement = read
+        .prepare("SELECT hash FROM blocks ORDER BY id LIMIT 7 OFFSET 1")
+        .unwrap();
+    let persisted = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        persisted,
+        blocks.iter().map(Hash384::to_hex).collect::<Vec<_>>()
+    );
+    drop(statement);
     drop(read);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_standby_batch_keeps_a_valid_first_block_when_the_next_job_is_out_of_order() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (mut client, jobs) = ready_batch(&rig, 3).await;
+    let (first, winning) = client.block_proof(&jobs[0], 0);
+    let (second, later) = client.block_proof(&jobs[1], 0);
+    let (third, skipped) = client.block_proof(&jobs[2], 0);
+    let input = json!({"id": 8000, "method": "mining.submit_batch", "params": [
+        [8000, jobs[0]["job_id"], hex::encode(first)],
+        [8001, jobs[2]["job_id"], hex::encode(third)],
+        [8002, jobs[1]["job_id"], hex::encode(second)],
+    ]})
+    .to_string()
+        + "\n";
+    client.writer.write_all(input.as_bytes()).await.unwrap();
+    for expected in 8000..8003 {
+        loop {
+            let reply = client.read().await;
+            if reply["id"].as_u64().is_some() {
+                assert_eq!(reply["id"], expected);
+                if expected == 8000 {
+                    assert_eq!(reply["result"], true);
+                } else {
+                    assert_eq!(reply["error"][0], RejectReason::StaleJob.code());
+                }
+                break;
+            }
+        }
+    }
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    for (hash, expected) in [(winning, true), (skipped, false), (later, false)] {
+        let persisted = read
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1)",
+                [hash.to_hex()],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, expected);
+    }
+    drop(read);
+    assert_eq!(
+        client
+            .call(
+                "mining.submit",
+                json!(["rig", jobs[1]["job_id"], hex::encode(second)])
+            )
+            .await["result"],
+        true
+    );
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_standby_batch_reissues_work_if_storage_refuses_the_tail() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (mut client, jobs) = ready_batch(&rig, 2).await;
+    let (first, winning) = client.block_proof(&jobs[0], 0);
+    let (second, refused) = client.block_proof(&jobs[1], 0);
+    let fault = crate::db::connect(&rig.database, false).unwrap();
+    fault
+        .execute_batch(&format!(
+            "CREATE TRIGGER batch_refusal BEFORE INSERT ON blocks WHEN NEW.hash='{}' \
+             BEGIN SELECT RAISE(ABORT,'test rejected block'); END;",
+            refused.to_hex()
+        ))
+        .unwrap();
+    let input = json!({"id": 8000, "method": "mining.submit_batch", "params": [
+        [8000, jobs[0]["job_id"], hex::encode(first)],
+        [8001, jobs[1]["job_id"], hex::encode(second)],
+    ]})
+    .to_string()
+        + "\n";
+    client.writer.write_all(input.as_bytes()).await.unwrap();
+    let mut replies = 0;
+    loop {
+        let frame = client.read().await;
+        match frame["id"].as_u64() {
+            Some(8000) => {
+                assert_eq!(replies, 0);
+                assert_eq!(frame["result"], true);
+                replies += 1;
+            }
+            Some(8001) => {
+                assert_eq!(replies, 1);
+                assert_eq!(frame["error"][0], RejectReason::RateLimited.code());
+                replies += 1;
+            }
+            _ if replies == 2 && frame["method"] == "mining.notify" => {
+                assert_ne!(frame["params"]["job_id"], jobs[1]["job_id"]);
+                assert_eq!(
+                    frame["params"]["registration_height"],
+                    jobs[1]["registration_height"]
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    fault.execute_batch("DROP TRIGGER batch_refusal").unwrap();
+    client.submit_block().await;
+    let counts: (i64, bool, bool) = fault
+        .query_row(
+            "SELECT COUNT(*), SUM(hash=?1)>0, SUM(hash=?2)>0 FROM blocks",
+            [winning.to_hex(), refused.to_hex()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (3, true, false));
+    drop(fault);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+}
+
+async fn ready_batch(rig: &Rig, count: usize) -> (Client, Vec<Value>) {
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+    let mut offered = client.submit_block().await.into_iter();
+    let mut jobs = vec![client.job.clone().unwrap()];
+    while jobs.len() < count {
+        let row = match offered.next() {
+            Some(row) => row,
+            None => client.read().await,
+        };
+        if row["method"] == "mining.standby" {
+            assert_eq!(row["params"]["replaces"], jobs.last().unwrap()["job_id"]);
+            assert_eq!(row["params"]["batchable"], true);
+            jobs.push(row["params"]["job"].clone());
+        }
+    }
+    (client, jobs)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

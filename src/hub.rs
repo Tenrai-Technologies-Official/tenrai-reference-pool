@@ -10,7 +10,7 @@ use crate::{
     pplns::ShareLog,
     rate::CheckBudget,
     registry::Registry,
-    stats::Stats,
+    stats::{Stats, WorkerKey},
     stratum::admission::Admission,
     work::WorkSource,
 };
@@ -53,10 +53,20 @@ impl Hub {
         let key = request.key.clone();
         let network = request.found.as_ref().map(|found| found.network_difficulty);
         let receipt = self.writer.accept_claimed(request, pending).await?;
+        self.record_committed(&key, network, &receipt);
+        Ok(receipt)
+    }
+
+    pub(crate) fn record_committed(
+        &self,
+        key: &WorkerKey,
+        network: Option<u128>,
+        receipt: &AcceptedReceipt,
+    ) {
         if receipt.fresh {
             self.registry.remember(&key.address, receipt.miner);
             self.stats
-                .accepted(&key, (receipt.miner, receipt.worker), receipt.weight);
+                .accepted(key, (receipt.miner, receipt.worker), receipt.weight);
             if receipt.mode == crate::config::Mode::Pplns
                 && let Ok(mut log) = self.pplns.lock()
                 && let Err(error) =
@@ -67,9 +77,8 @@ impl Hub {
                 );
             }
             if let (Some(block), Some(network)) = (&receipt.block, network) {
-                self.blocks.committed(self, &key, block, network);
+                self.blocks.committed(self, key, block, network);
             }
         }
-        Ok(receipt)
     }
 }

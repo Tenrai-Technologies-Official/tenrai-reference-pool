@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::BoxFuture;
+use reqwest::StatusCode;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
@@ -27,6 +28,7 @@ pub const TEMPLATE_LEASE: Duration = Duration::from_secs(5);
 const REQUEST_QUEUE: usize = 8_192;
 const SYNC_CHECK: Duration = Duration::from_secs(5);
 const NODE_RETRY: Duration = Duration::from_secs(1);
+const NODE_BUSY_RETRY: Duration = Duration::from_millis(100);
 /// Start the next epoch's dataset this many heights in advance.
 const PREFETCH_HEIGHTS: u64 = 1_024;
 /// Retain the previous epoch for this many heights.
@@ -409,7 +411,8 @@ impl Source {
                 }
             }
             Err(error) => {
-                self.retry_at = Some(Instant::now() + NODE_RETRY);
+                let retry = template_retry_delay(&error, self.retry_at.is_some());
+                self.retry_at = Some(Instant::now() + retry);
                 match self.outage.failed() {
                     Outage::Brief | Outage::Quiet => {
                         tracing::debug!("no work from the node: {error:#}");
@@ -586,6 +589,20 @@ fn progress(status: &SyncStatus) -> String {
         "height {}, {} {cuts} behind, {} {peers}",
         status.finalized_height, status.behind_by, status.peers
     )
+}
+
+fn template_retry_delay(error: &anyhow::Error, already_retrying: bool) -> Duration {
+    if !already_retrying
+        && matches!(
+            error.downcast_ref::<NodeError>(),
+            Some(NodeError::Status { status: StatusCode::SERVICE_UNAVAILABLE, message })
+                if message == "the node is busy; retry shortly"
+        )
+    {
+        NODE_BUSY_RETRY
+    } else {
+        NODE_RETRY
+    }
 }
 
 fn raise(known: &mut u64, height: u64) -> bool {

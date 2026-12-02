@@ -223,14 +223,14 @@ where
                 login,
                 password,
             } => self.authorize(id, &login, &password).await,
-            ClientMessage::EnableStandby { id, window }
+            ClientMessage::EnableStandby { id, window, batch }
                 if self.ready()
                     && match &self.wire {
                         Wire::V1(_) => true,
-                        Wire::Web(_) => window.is_none(),
+                        Wire::Web(_) => window.is_none() && !batch,
                         Wire::V2(_) => false,
                     }
-                    && self.standby.enable(window.unwrap_or(1)) =>
+                    && self.standby.enable(window.unwrap_or(1), batch) =>
             {
                 self.send(ServerMessage::reply(id, Value::Bool(true))).await
             }
@@ -245,6 +245,7 @@ where
                 self.send(ServerMessage::reject(id, RejectReason::Unauthorized))
                     .await
             }
+            ClientMessage::SubmitBatch(proofs) => self.submit_batch(proofs).await,
             ClientMessage::Unknown { id, method } => {
                 tracing::debug!(
                     "{} sent unsupported method {}",
@@ -297,6 +298,7 @@ where
         }
         if matches!(&self.wire, Wire::V1(_)) {
             result["standby_window"] = Value::from(MAX_STANDBY_WINDOW);
+            result["standby_batch_v1"] = Value::Bool(true);
         }
         self.send(ServerMessage::reply(id, result)).await?;
         self.request_work();

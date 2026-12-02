@@ -7,7 +7,7 @@ use crate::{
     chain::{Hash384, domain_hash},
     db::{
         accepted::{
-            AcceptanceError, AcceptedWork, FoundWork, ReplayReceipt,
+            AcceptanceError, AcceptedReceipt, AcceptedWork, FoundWork, ReplayReceipt,
             pending::{Refused, WorkLease},
         },
         now_millis,
@@ -16,6 +16,7 @@ use crate::{
         target::meets,
         template::{HEADER_BYTES, preimage},
     },
+    stats::WorkerKey,
 };
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -30,11 +31,11 @@ use tokio::{
 
 const VERIFY_WAIT: Duration = Duration::from_secs(2);
 
-struct Accepted {
-    job: Job,
-    header: [u8; HEADER_BYTES],
-    block: bool,
-    pending: Arc<WorkLease>,
+pub(super) struct Accepted {
+    pub(super) job: Job,
+    pub(super) header: [u8; HEADER_BYTES],
+    pub(super) block: bool,
+    pub(super) pending: Arc<WorkLease>,
 }
 
 impl<S> Session<'_, S>
@@ -43,6 +44,18 @@ where
 {
     pub(super) async fn submit(&mut self, id: Value, job_id: &str, nonce: &str) -> Result<()> {
         let (checked, retargeted) = self.check(job_id, nonce).await;
+        self.finish_single_submit(id, job_id, nonce, checked, retargeted)
+            .await
+    }
+
+    pub(super) async fn finish_single_submit(
+        &mut self,
+        id: Value,
+        job_id: &str,
+        nonce: &str,
+        checked: Result<Accepted, RejectReason>,
+        retargeted: bool,
+    ) -> Result<()> {
         let Some(key) = self.miner.as_ref().map(|miner| miner.key.clone()) else {
             return Ok(());
         };
@@ -50,19 +63,6 @@ where
         match checked {
             Ok(accepted) => {
                 let template = &accepted.job.work.template;
-                let found = accepted.block.then(|| FoundWork {
-                    header: accepted.header,
-                    body_hex: template.body_hex.clone(),
-                    height: template.height(),
-                    window_end: template.registration_window_end,
-                    network_difficulty: template.network_difficulty(),
-                    window_work: self
-                        .hub
-                        .config
-                        .pplns
-                        .window_work(template.network_difficulty()),
-                    fee_bps: self.hub.config.fees.bps(key.mode),
-                });
                 let (refill, armed_for_block) =
                     self.refill_while_recording(&accepted.job, accepted.block, retargeted);
                 let delivered = if accepted.block && !refill {
@@ -74,19 +74,7 @@ where
                     && !refill
                     && delivered.is_none()
                     && self.request_replacement(template.id);
-                let request = AcceptedWork {
-                    fingerprint: domain_hash(b"TRAI_POOL_ACCEPTED_WORK_V1", &[&accepted.header]),
-                    header: accepted.header,
-                    job_id: accepted.job.id,
-                    window_end: template.registration_window_end,
-                    key: key.clone(),
-                    time: now_millis(),
-                    weight: accepted.job.weight,
-                    lookback_millis: u64::try_from(self.hub.config.pplns.lookback.as_millis())
-                        .unwrap_or(u64::MAX),
-                    source: None,
-                    found,
-                };
+                let request = self.accepted_work(&accepted, &key);
                 let receipt = if refill {
                     self.record_with_standby(request, accepted.pending).await?
                 } else {
@@ -111,12 +99,7 @@ where
                         bail!("share outcome unknown; reconnect and retry the same proof: {error}")
                     }
                 };
-                // A duplicate proof stays assigned to its original receipt.
-                if receipt.fresh
-                    && let Some(miner) = &mut self.miner
-                {
-                    miner.ids = Some((receipt.miner, receipt.worker));
-                }
+                self.note_receipt(&receipt);
                 let mut retired = false;
                 let notice = if accepted.block {
                     let (template_id, leased) = (template.id, template.transactions > 0);
@@ -128,7 +111,8 @@ where
                     } else {
                         delivered
                     };
-                    let notice = self.promote_standby(template_id, accepted.job.id, delivered);
+                    let notice =
+                        self.promote_standby(template_id, accepted.job.id, delivered, false);
                     promoted = notice.is_some();
                     retired = !promoted && self.retire(template_id);
                     notice
@@ -176,32 +160,7 @@ where
                         }
                     }
                 }
-                let stale = reason == RejectReason::StaleJob;
-                let detail = stale.then(|| {
-                    Hash384::from_hex(job_id)
-                        .map_or("invalid_job_id", |id| self.jobs.stale_reason(id))
-                });
-                self.hub
-                    .stats
-                    .rejected(Some(&key), self.mode, reason.name(), detail);
-                self.hub.stats.protocol_share(self.protocol, Some(stale));
-                tracing::debug!(
-                    "share from {}.{} rejected: {}",
-                    key.address,
-                    key.name,
-                    reason.message()
-                );
-                let judged = !matches!(reason, RejectReason::StaleJob | RejectReason::RateLimited);
-                if judged
-                    && self.hub.admission.bans_enabled()
-                    && self.judge.record(false)
-                    && self.hub.admission.ban(self.peer.ip())
-                {
-                    self.send(ServerMessage::reject(id, RejectReason::Banned))
-                        .await?;
-                    bail!("banned for invalid shares");
-                }
-                self.send(ServerMessage::reject(id, reason)).await?;
+                self.respond_rejected(&key, id, job_id, reason).await?;
                 if let Some(job_id) = Hash384::from_hex(job_id) {
                     self.reissue_after_standby_failure(job_id).await?;
                 }
@@ -213,7 +172,84 @@ where
         Ok(())
     }
 
-    async fn check(&mut self, job_id: &str, nonce: &str) -> (Result<Accepted, RejectReason>, bool) {
+    pub(super) async fn respond_rejected(
+        &mut self,
+        key: &WorkerKey,
+        id: Value,
+        job_id: &str,
+        reason: RejectReason,
+    ) -> Result<()> {
+        let stale = reason == RejectReason::StaleJob;
+        let detail = stale.then(|| {
+            Hash384::from_hex(job_id).map_or("invalid_job_id", |id| self.jobs.stale_reason(id))
+        });
+        self.hub
+            .stats
+            .rejected(Some(key), self.mode, reason.name(), detail);
+        self.hub.stats.protocol_share(self.protocol, Some(stale));
+        tracing::debug!(
+            "share from {}.{} rejected: {}",
+            key.address,
+            key.name,
+            reason.message()
+        );
+        let judged = !matches!(reason, RejectReason::StaleJob | RejectReason::RateLimited);
+        if judged
+            && self.hub.admission.bans_enabled()
+            && self.judge.record(false)
+            && self.hub.admission.ban(self.peer.ip())
+        {
+            self.send(ServerMessage::reject(id, RejectReason::Banned))
+                .await?;
+            bail!("banned for invalid shares");
+        }
+        self.send(ServerMessage::reject(id, reason)).await
+    }
+
+    pub(super) fn note_receipt(&mut self, receipt: &AcceptedReceipt) {
+        // A duplicate proof stays assigned to its original receipt.
+        if receipt.fresh
+            && let Some(miner) = &mut self.miner
+        {
+            miner.ids = Some((receipt.miner, receipt.worker));
+        }
+    }
+
+    pub(super) fn accepted_work(&self, accepted: &Accepted, key: &WorkerKey) -> AcceptedWork {
+        let template = &accepted.job.work.template;
+        let found = accepted.block.then(|| FoundWork {
+            header: accepted.header,
+            body_hex: template.body_hex.clone(),
+            height: template.height(),
+            window_end: template.registration_window_end,
+            network_difficulty: template.network_difficulty(),
+            window_work: self
+                .hub
+                .config
+                .pplns
+                .window_work(template.network_difficulty()),
+            fee_bps: self.hub.config.fees.bps(key.mode),
+        });
+        AcceptedWork {
+            fingerprint: domain_hash(b"TRAI_POOL_ACCEPTED_WORK_V1", &[&accepted.header]),
+            header: accepted.header,
+            job_id: accepted.job.id,
+            window_end: template.registration_window_end,
+            key: key.clone(),
+            time: now_millis(),
+            weight: accepted.job.weight,
+            lookback_millis: u64::try_from(self.hub.config.pplns.lookback.as_millis())
+                .unwrap_or(u64::MAX),
+            source: None,
+            found,
+        }
+    }
+
+    pub(super) async fn check(
+        &mut self,
+        job_id: &str,
+        nonce: &str,
+    ) -> (Result<Accepted, RejectReason>, bool) {
         let Some(nonce) = parse_nonce(nonce, &self.prefix) else {
             return (Err(RejectReason::Malformed), false);
         };
@@ -232,6 +268,32 @@ where
             Ok(job) => job,
             Err(reason) => return (Err(reason), false),
         };
+        self.check_claimed(job, nonce, pending).await
+    }
+
+    pub(super) async fn check_prepared(
+        &mut self,
+        job: Job,
+        nonce: &str,
+    ) -> (Result<Accepted, RejectReason>, bool) {
+        let Some(nonce) = parse_nonce(nonce, &self.prefix) else {
+            return (Err(RejectReason::Malformed), false);
+        };
+        let pending = match self.hub.writer.claim_work(job.id, nonce) {
+            Ok(pending) => pending,
+            Err(Refused::Busy) => return (Err(RejectReason::RateLimited), false),
+            Err(Refused::Pending) => return (Err(RejectReason::Duplicate), false),
+        };
+        self.check_claimed(job, nonce, pending).await
+    }
+
+    async fn check_claimed(
+        &mut self,
+        job: Job,
+        nonce: [u8; 32],
+        pending: Arc<WorkLease>,
+    ) -> (Result<Accepted, RejectReason>, bool) {
+        let job_id = job.id;
         let retargeted = self.vardiff.record(Instant::now(), job.weight);
         let verified = self.verify(job, nonce, pending).await;
         match &verified {

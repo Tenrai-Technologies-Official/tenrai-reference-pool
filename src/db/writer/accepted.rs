@@ -50,6 +50,42 @@ impl Writer {
             .map_err(|_| AcceptanceError::Unknown("writer reply unavailable".into()))?
             .map_err(AcceptanceError::Unknown)
     }
+
+    pub(crate) async fn accept_batch(
+        &self,
+        requests: Vec<(AcceptedWork, Arc<crate::db::accepted::pending::WorkLease>)>,
+    ) -> std::result::Result<Vec<AcceptedReceipt>, AcceptanceError> {
+        if !(1..=MAX_ACCEPT_BATCH).contains(&requests.len()) {
+            return Err(AcceptanceError::Busy);
+        }
+        for (request, pending) in &requests {
+            let nonce = request.header[248..280]
+                .try_into()
+                .map_err(|_| AcceptanceError::Unknown("invalid canonical header".into()))?;
+            if request.found.is_none() || !pending.matches(&self.pending, request.job_id, nonce) {
+                return Err(AcceptanceError::Unknown(
+                    "the block proof batch lacks a matching intake lease".into(),
+                ));
+            }
+        }
+        let permit = Arc::new(
+            Arc::clone(&self.accepting)
+                .try_acquire_many_owned(requests.len() as u32)
+                .map_err(|_| AcceptanceError::Busy)?,
+        );
+        let (done, answer) = oneshot::channel();
+        self.sender
+            .try_send(Op::AcceptBatch {
+                requests,
+                permit,
+                done,
+            })
+            .map_err(|_| AcceptanceError::Busy)?;
+        answer
+            .await
+            .map_err(|_| AcceptanceError::Unknown("writer reply unavailable".into()))?
+            .map_err(AcceptanceError::Unknown)
+    }
     pub(crate) fn claim_work(
         &self,
         job: Hash384,
@@ -120,26 +156,74 @@ pub(super) fn apply(
     replies: &mut Vec<Reply>,
     rows: &mut BlockRows,
 ) -> Result<()> {
+    match apply_one(transaction, request)? {
+        Ok(receipt) => {
+            note_block(rows, &receipt);
+            replies.push(answer(done, receipt));
+        }
+        Err(error) => reject_after_commit(replies, done, error),
+    }
+    Ok(())
+}
+
+pub(super) fn apply_batch(
+    transaction: &Transaction<'_>,
+    requests: Vec<(AcceptedWork, Arc<crate::db::accepted::pending::WorkLease>)>,
+    done: oneshot::Sender<Result<Vec<AcceptedReceipt>, String>>,
+    replies: &mut Vec<Reply>,
+    rows: &mut BlockRows,
+) -> Result<()> {
+    let mut receipts = Vec::with_capacity(requests.len());
+    for (request, _) in requests {
+        match apply_one(transaction, request)? {
+            Ok(receipt) => {
+                note_block(rows, &receipt);
+                receipts.push(receipt);
+            }
+            Err(error) if receipts.is_empty() => {
+                reject_after_commit(replies, done, error);
+                return Ok(());
+            }
+            Err(_) => break,
+        }
+    }
+    replies.push(answer(done, receipts));
+    Ok(())
+}
+
+fn apply_one(
+    transaction: &Transaction<'_>,
+    request: AcceptedWork,
+) -> Result<Result<AcceptedReceipt, String>> {
     transaction.execute_batch("SAVEPOINT accept_one_work")?;
     match crate::db::accepted::apply(transaction, request) {
         Ok(receipt) => {
             transaction.execute_batch("RELEASE accept_one_work")?;
-            if receipt.fresh
-                && let Some(block) = &receipt.block
-            {
-                rows.added.push((block.hash, block.id));
-            }
-            replies.push(answer(done, receipt));
+            Ok(Ok(receipt))
         }
         Err(error) => {
             transaction.execute_batch("ROLLBACK TO accept_one_work; RELEASE accept_one_work")?;
-            let message = format!("{error:#}");
-            replies.push(Box::new(move |failed| {
-                let _ = done.send(Err(failed.unwrap_or(message)));
-            }));
+            Ok(Err(format!("{error:#}")))
         }
     }
-    Ok(())
+}
+
+fn note_block(rows: &mut BlockRows, receipt: &AcceptedReceipt) {
+    if receipt.fresh
+        && let Some(block) = &receipt.block
+    {
+        rows.added.push((block.hash, block.id));
+    }
+}
+
+fn reject_after_commit<T: 'static>(
+    replies: &mut Vec<Reply>,
+    done: oneshot::Sender<Result<T, String>>,
+    error: String,
+) {
+    replies.push(Box::new(move |failed| {
+        let _ = done.send(Err(failed.unwrap_or(error)));
+    }));
 }
 
 pub(super) fn record_block(

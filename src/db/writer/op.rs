@@ -13,7 +13,10 @@ impl Op {
     }
 
     pub(super) const fn flush_soon(&self) -> bool {
-        matches!(self, Self::AcceptWork { .. } | Self::ReplayWork { .. }) || self.block_retry()
+        matches!(
+            self,
+            Self::AcceptWork { .. } | Self::AcceptBatch { .. } | Self::ReplayWork { .. }
+        ) || self.block_retry()
     }
 
     /// Written with a full sync: found blocks and payouts cannot be read back from the chain.
@@ -29,6 +32,7 @@ impl Op {
                 | Self::Credit { .. }
                 | Self::BlockFound { .. }
                 | Self::AcceptWork { .. }
+                | Self::AcceptBatch { .. }
                 | Self::EnsureMiner { .. }
                 | Self::PayoutCreate { .. }
                 | Self::PayoutAttempt { .. }
@@ -63,6 +67,7 @@ impl Op {
     pub(super) const fn kind(&self) -> &'static str {
         match self {
             Self::AcceptWork { .. } => "accepted work",
+            Self::AcceptBatch { .. } => "accepted work batch",
             Self::ReplayWork { .. } => "receipt replay",
             Self::EnsureMiner { .. } => "ensure miner",
             Self::Miner { .. } => "miner",

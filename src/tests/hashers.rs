@@ -7,6 +7,34 @@ use crate::{
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
+fn a_busy_template_request_gets_only_one_short_retry() {
+    let status = |status, message: &str| NodeError::Status {
+        status,
+        message: message.into(),
+    };
+    let busy = status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the node is busy; retry shortly",
+    );
+    let busy = Err::<(), _>(busy)
+        .context("template request failed")
+        .unwrap_err();
+    let unavailable = status(StatusCode::SERVICE_UNAVAILABLE, "node is still syncing").into();
+    let throttled = status(
+        StatusCode::TOO_MANY_REQUESTS,
+        "the node is busy; retry shortly",
+    )
+    .into();
+    assert_eq!(
+        template_retry_delay(&busy, false),
+        Duration::from_millis(100)
+    );
+    assert_eq!(template_retry_delay(&busy, true), NODE_RETRY);
+    assert_eq!(template_retry_delay(&unavailable, false), NODE_RETRY);
+    assert_eq!(template_retry_delay(&throttled, false), NODE_RETRY);
+}
+
+#[test]
 fn optional_template_leases_limit_start_rate_and_outstanding_reservations() {
     let mut leases = OptionalLeases::default();
     let now = Instant::now();

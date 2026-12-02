@@ -6,12 +6,15 @@ use std::{
     collections::BTreeMap,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
 
 const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 8_192;
+pub(crate) const MAX_ACCEPT_BATCH: usize = 6;
 /// Writes are batched for up to this long; every commit rewrites the pages it touched.
 const FLUSH_DELAY: Duration = Duration::from_secs(1);
 const SHORT_FLUSH_DELAY: Duration = Duration::from_millis(5);
@@ -49,6 +52,14 @@ pub enum Op {
         permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
         pending: Option<std::sync::Arc<super::accepted::pending::WorkLease>>,
         done: oneshot::Sender<Result<super::accepted::AcceptedReceipt, String>>,
+    },
+    AcceptBatch {
+        requests: Vec<(
+            super::accepted::AcceptedWork,
+            Arc<super::accepted::pending::WorkLease>,
+        )>,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+        done: oneshot::Sender<Result<Vec<super::accepted::AcceptedReceipt>, String>>,
     },
     ReplayWork {
         job: Hash384,
@@ -339,31 +350,27 @@ impl Writer {
 }
 
 fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, ids: &BlockIds) {
+    let waker = Waker::from(Arc::new(WriterWake(thread::current())));
+    let mut context = Context::from_waker(&waker);
     while let Some(first) = receiver.blocking_recv() {
-        let mut batch = vec![first];
-        let mut deadline = Instant::now()
-            + if batch[0].flush_soon() {
+        let started = Instant::now();
+        let mut urgent = first.urgent();
+        let mut deadline = started
+            + if first.flush_soon() {
                 SHORT_FLUSH_DELAY
             } else {
                 FLUSH_DELAY
             };
-        while batch.len() < MAX_BATCH && !batch.iter().any(Op::urgent) {
-            match receiver.try_recv() {
-                Ok(op) => {
-                    if op.flush_soon() {
-                        deadline = deadline.min(Instant::now() + SHORT_FLUSH_DELAY);
-                    }
-                    batch.push(op);
-                }
-                Err(mpsc::error::TryRecvError::Empty) if Instant::now() < deadline => {
-                    std::thread::sleep(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(10)),
-                    );
-                }
-                Err(_) => break,
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH && !urgent {
+            let Some(op) = receive_before(&mut receiver, &mut context, deadline) else {
+                break;
+            };
+            if op.flush_soon() {
+                deadline = deadline.min(Instant::now() + SHORT_FLUSH_DELAY);
             }
+            urgent = op.urgent();
+            batch.push(op);
         }
         while batch.len() < MAX_BATCH {
             match receiver.try_recv() {
@@ -375,10 +382,40 @@ fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, ids: &Block
         if stopping {
             receiver.close();
         }
-        commit(&mut connection, batch, ids);
+        let gather = started.elapsed();
+        commit_with_gather(&mut connection, batch, ids, gather);
         if stopping {
             return;
         }
+    }
+}
+
+struct WriterWake(Thread);
+
+impl Wake for WriterWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn receive_before(
+    receiver: &mut mpsc::Receiver<Op>,
+    context: &mut Context<'_>,
+    deadline: Instant,
+) -> Option<Op> {
+    loop {
+        if let Poll::Ready(op) = receiver.poll_recv(context) {
+            return op;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        thread::park_timeout(remaining);
     }
 }
 
@@ -389,7 +426,17 @@ struct BlockRows {
     removed: Vec<Hash384>,
 }
 
+#[cfg(test)]
 fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
+    commit_with_gather(connection, batch, ids, Duration::ZERO);
+}
+
+fn commit_with_gather(
+    connection: &mut Connection,
+    batch: Vec<Op>,
+    ids: &BlockIds,
+    gather: Duration,
+) {
     let started = Instant::now();
     let count = batch.len();
     // These permits survive every await cancellation and remain held through physical commit
@@ -397,19 +444,22 @@ fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
     let accepting = batch
         .iter()
         .filter_map(|op| match op {
-            Op::AcceptWork { permit, .. } | Op::ReplayWork { permit, .. } => {
-                Some(std::sync::Arc::clone(permit))
+            Op::AcceptWork { permit, .. }
+            | Op::AcceptBatch { permit, .. }
+            | Op::ReplayWork { permit, .. } => Some(std::sync::Arc::clone(permit)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut pending_work = Vec::new();
+    for op in &batch {
+        match op {
+            Op::AcceptWork { pending, .. } => pending_work.extend(pending.iter().cloned()),
+            Op::AcceptBatch { requests, .. } => {
+                pending_work.extend(requests.iter().map(|(_, lease)| Arc::clone(lease)));
             }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let pending_work = batch
-        .iter()
-        .filter_map(|op| match op {
-            Op::AcceptWork { pending, .. } => pending.clone(),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+            _ => {}
+        }
+    }
     let telemetry = batch
         .iter()
         .filter_map(|op| match op {
@@ -438,15 +488,26 @@ fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
         "NORMAL"
     };
     let mut rows = BlockRows::default();
+    let (mut lock_time, mut apply_time, mut sync_time) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let result = (|| -> Result<()> {
         // A failed FULL-sync request may never acknowledge monetary intent or effects.
         connection.pragma_update(None, "synchronous", sync)?;
         // IMMEDIATE takes the write lock at BEGIN, where the busy timeout applies; an upgrade would not wait.
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for op in batch {
-            apply(&transaction, op, &mut replies, &mut rows)?;
-        }
-        transaction.commit()?;
+        let lock_started = Instant::now();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate);
+        lock_time = lock_started.elapsed();
+        let transaction = transaction?;
+        let apply_started = Instant::now();
+        let applied = batch
+            .into_iter()
+            .try_for_each(|op| apply(&transaction, op, &mut replies, &mut rows));
+        apply_time = apply_started.elapsed();
+        applied?;
+        let sync_started = Instant::now();
+        let committed = transaction.commit();
+        sync_time = sync_started.elapsed();
+        committed?;
         Ok(())
     })();
     if result.is_ok() {
@@ -464,11 +525,21 @@ fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
     let elapsed = started.elapsed();
     if elapsed > SLOW_COMMIT {
         tracing::warn!(
+            gather_ms = gather.as_secs_f64() * 1000.0,
+            lock_ms = lock_time.as_secs_f64() * 1000.0,
+            apply_ms = apply_time.as_secs_f64() * 1000.0,
+            sync_ms = sync_time.as_secs_f64() * 1000.0,
+            %sync,
             "database commit of {count} changes ({kinds}) took {} ms",
             elapsed.as_millis()
         );
     } else {
         tracing::debug!(
+            gather_ms = gather.as_secs_f64() * 1000.0,
+            lock_ms = lock_time.as_secs_f64() * 1000.0,
+            apply_ms = apply_time.as_secs_f64() * 1000.0,
+            sync_ms = sync_time.as_secs_f64() * 1000.0,
+            %sync,
             "database commit of {count} changes ({kinds}) in {} ms",
             elapsed.as_millis()
         );
@@ -500,6 +571,9 @@ fn apply(
             done,
         } => {
             accepted::apply(transaction, *request, done, replies, rows)?;
+        }
+        Op::AcceptBatch { requests, done, .. } => {
+            accepted::apply_batch(transaction, requests, done, replies, rows)?;
         }
         Op::ReplayWork {
             job,

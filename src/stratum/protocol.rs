@@ -10,6 +10,7 @@ pub const MAX_LINE_BYTES: usize = 16_384;
 pub const MAX_WORKER_BYTES: usize = 32;
 pub const DEFAULT_WORKER: &str = "default";
 pub(super) const MAX_STANDBY_WINDOW: u64 = 6;
+pub(super) const MAX_BATCH_PROOFS: usize = MAX_STANDBY_WINDOW as usize;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JobNotice {
@@ -65,16 +66,25 @@ pub enum ClientMessage {
     EnableStandby {
         id: Value,
         window: Option<u64>,
+        batch: bool,
     },
     Submit {
         id: Value,
         job_id: String,
         nonce: String,
     },
+    SubmitBatch(Vec<BlockSubmission>),
     Unknown {
         id: Value,
         method: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockSubmission {
+    pub id: Value,
+    pub job_id: String,
+    pub nonce: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +97,7 @@ pub enum ServerMessage {
     Standby {
         replaces: String,
         job: JobNotice,
+        batchable: bool,
     },
     SetTarget(String),
 }
@@ -203,32 +214,68 @@ impl ClientMessage {
                 password: text(1).unwrap_or_default(),
             },
             "mining.enable_standby" => {
-                let window = match value
+                let (window, batch) = match value
                     .get("params")
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                 {
-                    Some([]) => None,
-                    Some([width]) => Some(
-                        width
-                            .as_u64()
-                            .ok_or(ProtocolError::Shape("standby width"))?,
+                    Some([]) => (None, false),
+                    Some([width]) | Some([width, Value::Bool(true)]) => (
+                        Some(
+                            width
+                                .as_u64()
+                                .ok_or(ProtocolError::Shape("standby width"))?,
+                        ),
+                        params.len() == 2,
                     ),
                     _ => return Err(ProtocolError::Shape("standby parameters")),
                 };
-                Self::EnableStandby { id, window }
+                Self::EnableStandby { id, window, batch }
             }
             "mining.submit" => Self::Submit {
                 id,
                 job_id: text(1).ok_or(ProtocolError::Shape("submit job id"))?,
                 nonce: text(2).ok_or(ProtocolError::Shape("submit nonce"))?,
             },
+            "mining.submit_batch" => Self::SubmitBatch(block_submissions(id, params)?),
             other => Self::Unknown {
                 id,
                 method: other.chars().take(64).collect(),
             },
         })
     }
+}
+
+fn block_submissions(id: Value, params: &[Value]) -> Result<Vec<BlockSubmission>, ProtocolError> {
+    let malformed = || ProtocolError::Shape("batch submissions");
+    if !(2..=MAX_BATCH_PROOFS).contains(&params.len()) {
+        return Err(malformed());
+    }
+    let mut submissions = Vec::<BlockSubmission>::with_capacity(params.len());
+    for row in params {
+        let [proof_id, job_id, nonce] = row.as_array().map(Vec::as_slice).ok_or_else(malformed)?
+        else {
+            return Err(malformed());
+        };
+        let job_id = job_id.as_str().ok_or_else(malformed)?;
+        let nonce = nonce.as_str().ok_or_else(malformed)?;
+        if !proof_id.is_u64()
+            || (submissions.is_empty() && *proof_id != id)
+            || job_id.len() != 96
+            || nonce.len() != 64
+            || submissions
+                .iter()
+                .any(|proof| proof.id == *proof_id || proof.job_id == job_id)
+        {
+            return Err(malformed());
+        }
+        submissions.push(BlockSubmission {
+            id: proof_id.clone(),
+            job_id: job_id.to_owned(),
+            nonce: nonce.to_owned(),
+        });
+    }
+    Ok(submissions)
 }
 
 impl ServerMessage {
@@ -255,7 +302,17 @@ impl ServerMessage {
                 }
             },
             Self::Notify(job) => json!({"id": null, "method": "mining.notify", "params": job}),
-            Self::Standby { replaces, job } => json!({"id": null, "method": "mining.standby", "params": {"replaces": replaces, "job": job}}),
+            Self::Standby {
+                replaces,
+                job,
+                batchable,
+            } => {
+                let mut params = json!({"replaces": replaces, "job": job});
+                if *batchable {
+                    params["batchable"] = Value::Bool(true);
+                }
+                json!({"id": null, "method": "mining.standby", "params": params})
+            }
             Self::SetTarget(target) => {
                 json!({"id": null, "method": "mining.set_target", "params": [target]})
             }

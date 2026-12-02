@@ -9,11 +9,14 @@ use std::{
     sync::Arc,
 };
 
+mod batch;
+
 const MAX_TEMPLATES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Standby {
     window: usize,
+    batch: bool,
     armed: bool,
     transaction_candidate: bool,
     pub(super) pending: Option<PendingWork>,
@@ -29,16 +32,21 @@ struct PreparedJob {
 }
 
 impl Standby {
-    pub(super) fn enable(&mut self, width: u64) -> bool {
-        if !(1..=MAX_STANDBY_WINDOW).contains(&width) {
+    pub(super) fn enable(&mut self, width: u64, batch: bool) -> bool {
+        if !(1..=MAX_STANDBY_WINDOW).contains(&width) || (batch && width < 2) {
             return false;
         }
         let width = width as usize;
-        if self.window != 0 && self.window != width {
+        if self.window != 0 && (self.window != width || self.batch != batch) {
             return false;
         }
         self.window = width;
+        self.batch = batch;
         true
+    }
+
+    pub(super) const fn batches(&self) -> bool {
+        self.batch
     }
 
     pub(super) fn has_prepared(&self) -> bool {
@@ -193,6 +201,7 @@ where
         let offer = ServerMessage::Standby {
             replaces: prepared.replaces.to_hex(),
             job: prepared.notice.clone(),
+            batchable: self.standby.batch && prepared.job.work.template.transactions == 0,
         };
         self.standby.ready.push_back(prepared);
         self.send(offer).await?;
@@ -262,6 +271,7 @@ where
         template: Hash384,
         block_job: Hash384,
         delivered: Option<Arc<Work>>,
+        already_committed: bool,
     ) -> Option<JobNotice> {
         if self.standby.window == 0 {
             return None;
@@ -284,7 +294,8 @@ where
         if replaces != block_job
             || Some(replaces) != self.current_job
             || !self.standby_usable(&job.work)
-            || self.standby.window > 1
+            || !already_committed
+                && self.standby.window > 1
                 && job.share_target
                     != target_for(u128::from(self.vardiff.difficulty()))
                         .max(job.work.template.target)
