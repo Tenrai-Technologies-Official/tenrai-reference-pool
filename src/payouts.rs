@@ -655,7 +655,10 @@ impl Payouts {
         {
             return;
         }
-        match self.wallet.compound(&self.settings.fee).await {
+        let max_open = status
+            .compound_open_limit
+            .then_some(self.settings.compound_open);
+        match self.wallet.compound(&self.settings.fee, max_open).await {
             Ok(sent) => {
                 if requested
                     && sent > 0
@@ -663,9 +666,11 @@ impl Payouts {
                 {
                     review.compound_requested = false;
                 }
-                tracing::info!(
-                    "compounding {outputs} wallet outputs in {sent} more transactions, {open} were open"
-                );
+                if sent > 0 {
+                    tracing::info!(
+                        "compounding {outputs} wallet outputs in {sent} more transactions, {open} were open"
+                    );
+                }
             }
             Err(WalletError::Rpc { message, .. }) => {
                 tracing::debug!("the wallet daemon did not compound: {message}");

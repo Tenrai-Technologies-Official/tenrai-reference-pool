@@ -98,6 +98,8 @@ pub struct Status {
     pub pending_compounds: Option<u64>,
     #[serde(default)]
     pub pending_executable_compounds: Option<u64>,
+    #[serde(default)]
+    pub compound_open_limit: bool,
 }
 
 /// Daemon archive, account and chain binding from fresh status.
@@ -493,8 +495,12 @@ impl Wallet {
     }
 
     /// Compound address outputs and return the number of transactions sent.
-    pub async fn compound(&self, fee: &str) -> Result<usize, WalletError> {
-        let document = self.call("compound", json!({"fee": fee})).await?;
+    pub async fn compound(&self, fee: &str, max_open: Option<u64>) -> Result<usize, WalletError> {
+        let parameters = match max_open {
+            Some(limit) => json!({"fee": fee, "max_open_transactions": limit}),
+            None => json!({"fee": fee}),
+        };
+        let document = self.call("compound", parameters).await?;
         Ok(document
             .get("transactions")
             .and_then(Value::as_array)

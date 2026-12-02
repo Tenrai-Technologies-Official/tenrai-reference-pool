@@ -8,6 +8,7 @@ struct Daemon {
     chain: String,
     lose_ack: bool,
     supports_deferral: bool,
+    supports_compound_limit: bool,
     preflight: Option<Preflight>,
     pending_sends: u64,
     compounds_open: Option<u64>,
@@ -41,6 +42,7 @@ async fn serving_archive(
         chain: test_support::CHAIN.to_hex(),
         lose_ack: true,
         supports_deferral: false,
+        supports_compound_limit: false,
         preflight: None,
         pending_sends: 0,
         compounds_open: Some(0),
@@ -72,6 +74,9 @@ async fn serving_archive(
                         }
                         if let Some(open) = daemon.executable_compounds_open {
                             status["pending_executable_compounds"] = json!(open);
+                        }
+                        if daemon.supports_compound_limit {
+                            status["compound_open_limit"] = json!(true);
                         }
                         Some(Ok(status))
                     }
@@ -221,19 +226,20 @@ async fn compound_throttle_counts_executable_transactions_with_legacy_fallback()
     let rows = payouts.reader.read(read::open_payouts).await.unwrap();
     let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
 
-    for (sends, compounds, executable, starts_wave) in [
-        (2, Some(2), Some(1), false),
-        (2, Some(2), Some(0), true),
-        (2, Some(1), None, false),
-        (2, Some(0), None, true),
-        (1, None, None, false),
-        (0, None, None, true),
+    for (sends, compounds, executable, supports_limit, starts_wave) in [
+        (2, Some(2), Some(1), true, false),
+        (2, Some(2), Some(0), true, true),
+        (2, Some(1), None, false, false),
+        (2, Some(0), None, false, true),
+        (1, None, None, false, false),
+        (0, None, None, false, true),
     ] {
         {
             let mut state = daemon.lock().unwrap();
             state.pending_sends = sends;
             state.compounds_open = compounds;
             state.executable_compounds_open = executable;
+            state.supports_compound_limit = supports_limit;
             state.calls.clear();
         }
         payouts.compound().await;
@@ -249,6 +255,13 @@ async fn compound_throttle_counts_executable_transactions_with_legacy_fallback()
             .map(|call| call["method"].as_str().unwrap())
             .collect();
         assert_eq!(methods, expected);
+        if starts_wave {
+            let parameters = &state.calls[1]["params"];
+            assert_eq!(
+                parameters.get("max_open_transactions"),
+                supports_limit.then(|| json!(1)).as_ref()
+            );
+        }
     }
 
     assert_reserved(&payouts, id, &request_id).await;
