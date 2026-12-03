@@ -22,14 +22,11 @@ impl BuildLease {
         self._owner.clone()
     }
 }
-struct State {
-    closed: bool,
-    background: Option<JoinHandle<()>>,
-}
 pub(super) struct BuildLifetime {
+    closed: AtomicBool,
     owner: Option<crate::db::ProcessLease>,
     physical: Arc<Semaphore>,
-    state: Mutex<State>,
+    background: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     hook: Mutex<Option<BuildHook>>,
     #[cfg(test)]
@@ -38,12 +35,10 @@ pub(super) struct BuildLifetime {
 impl BuildLifetime {
     pub(super) fn new(owner: Option<crate::db::ProcessLease>) -> Self {
         Self {
+            closed: AtomicBool::new(false),
             owner,
             physical: Arc::new(Semaphore::new(1)),
-            state: Mutex::new(State {
-                closed: false,
-                background: None,
-            }),
+            background: Mutex::new(None),
             #[cfg(test)]
             hook: Mutex::new(None),
             #[cfg(test)]
@@ -51,7 +46,7 @@ impl BuildLifetime {
         }
     }
     pub(super) fn closed(&self) -> bool {
-        self.state.lock().map_or(true, |state| state.closed)
+        self.closed.load(Ordering::Acquire)
     }
     pub(super) fn ensure_open(&self) -> Result<()> {
         if self.closed() {
@@ -60,10 +55,7 @@ impl BuildLifetime {
         Ok(())
     }
     pub(super) fn stop(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .closed = true;
+        self.closed.store(true, Ordering::Release);
     }
     pub(super) async fn begin(&self) -> Result<BuildLease> {
         self.ensure_open()?;
@@ -82,36 +74,27 @@ impl BuildLifetime {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut background) = self.background.lock() else {
             return;
         };
-        if state.closed
-            || state
-                .background
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
-        {
+        if self.closed() || background.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let previous = state.background.take();
-        state.background = Some(tokio::spawn(task(previous)));
+        let previous = background.take();
+        *background = Some(tokio::spawn(task(previous)));
     }
     #[cfg(test)]
     pub(super) fn prefetch_running(&self) -> bool {
-        self.state.lock().is_ok_and(|state| {
-            state
-                .background
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
-        })
+        self.background
+            .lock()
+            .is_ok_and(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
     }
     pub(super) async fn close(&self) -> Result<()> {
         self.stop();
         let background = self
-            .state
+            .background
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .background
             .take();
         if let Some(background) = background
             && let Err(error) = background.await
@@ -192,9 +175,13 @@ impl SourceControl {
     pub(super) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+    pub(super) fn stop_builds(&self) {
+        self.hashers.lifetime.stop();
+    }
+
     pub(super) async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
-        self.hashers.lifetime.stop();
+        self.stop_builds();
         let _ = self.stop.send(true);
         let task = self
             .task

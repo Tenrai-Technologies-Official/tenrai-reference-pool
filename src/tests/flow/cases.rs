@@ -115,6 +115,15 @@ async fn opted_in_idle_job_credits_only_two_nonce_distinct_blocks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consumed_idle_burst_offers_same_cut_standby_during_the_second_commit() {
+    check_idle_burst_standby(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_idle_block_offers_same_cut_standby_before_the_second_proof() {
+    check_idle_burst_standby(false).await;
+}
+
+async fn check_idle_burst_standby(submit_second: bool) {
     let rig = rig().await;
     rig.node.chain.lock().unwrap().report_idle_mempool = true;
     let (stop, pool) = start(&rig.config);
@@ -174,6 +183,51 @@ async fn consumed_idle_burst_offers_same_cut_standby_during_the_second_commit() 
             break;
         }
         assert_ne!(frame["method"], "mining.standby");
+    }
+
+    if !submit_second {
+        drop(lock);
+        let mut offer = None;
+        let started = Instant::now();
+        let successor = loop {
+            let frame = client.read().await;
+            if frame["method"] == "mining.standby" {
+                assert!(offer.is_none());
+                assert_eq!(frame["params"]["replaces"], old["job_id"]);
+                assert!(frame["params"].get("batchable").is_none());
+                assert!(frame["params"]["job"].get("block_quota").is_none());
+                offer = Some((frame["params"]["job"].clone(), started.elapsed()));
+            }
+            if frame["method"] == "mining.notify" {
+                break frame["params"].clone();
+            }
+        };
+        assert_eq!(successor["registration_height"], old["registration_height"]);
+        assert_ne!(successor["job_id"], old["job_id"]);
+        assert_eq!(client.call("mining.submit", second).await["error"][0], 21);
+        assert_eq!(client.call("mining.submit", first).await["result"], true);
+        let (nonce, next_block) = client.block_proof(&successor, 0);
+        let next = json!(["rig", successor["job_id"], hex::encode(nonce)]);
+        assert_eq!(client.call("mining.submit", next).await["result"], true);
+        until("the two committed blocks", async || {
+            let blocks = rig.node.candidates();
+            (blocks.contains(&first_block) && blocks.contains(&next_block)).then_some(())
+        })
+        .await;
+        assert!(!rig.node.candidates().contains(&second_block));
+        let read = crate::db::connect(&rig.database, true).unwrap();
+        let credits: u64 = read
+            .query_row("SELECT COUNT(*) FROM accepted_work", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(credits, 2);
+        drop((client, read));
+        stop.send(()).unwrap();
+        pool.await.unwrap().unwrap();
+        let (offered, elapsed) =
+            offer.expect("a standby offered without submitting a second proof");
+        assert_eq!(offered, successor);
+        eprintln!("same-cut standby after first durable reply: {elapsed:?}");
+        return;
     }
 
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();

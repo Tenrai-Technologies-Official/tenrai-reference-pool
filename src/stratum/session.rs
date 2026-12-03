@@ -486,6 +486,9 @@ where
             return Ok(());
         }
         if self.defer_idle_replacement(&work) {
+            if self.standby.batches() && !self.standby.has_prepared() {
+                self.assign_standby(Ok(work)).await?;
+            }
             return Ok(());
         }
         self.close_empty_burst();

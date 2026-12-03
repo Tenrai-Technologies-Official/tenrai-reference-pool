@@ -135,6 +135,10 @@ type Filler = watch::Sender<Option<Arc<Work>>>;
 pub(crate) type FillerUpdates = watch::Receiver<Option<Arc<Work>>>;
 
 impl WorkSource {
+    pub(crate) fn stop_builds(&self) {
+        self.control.stop_builds();
+    }
+
     /// Stop intake and drain work sources and dataset builds before releasing the database.
     pub async fn close(&self) -> Result<()> {
         self.control.close().await?;
@@ -893,12 +897,16 @@ impl Hashers {
         let (profile, chain, threads, free) = (self.profile, self.chain, self.threads, self.free);
         let started = Instant::now();
         let lease = self.lifetime.begin().await?;
+        let lifetime = Arc::clone(&self.lifetime);
         #[cfg(test)]
         let hook = self.lifetime.take_hook();
-        let (hasher, missing, _physical_lease) = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(hook) = hook {
                 hook.wait();
+            }
+            if lifetime.closed() {
+                return None;
             }
             let mut hasher = match cached {
                 Some(hasher) => hasher.reuse_cache(),
@@ -911,15 +919,21 @@ impl Hashers {
             let missing = match room(profile, spare, free()) {
                 Ok(()) => {
                     tracing::info!("building the TenQ dataset for epoch {epoch}");
-                    hasher.add_dataset(threads).err()
+                    match hasher.add_dataset_until(threads, || lifetime.closed()) {
+                        Ok(true) => None,
+                        Ok(false) => return None,
+                        Err(missing) => Some(missing),
+                    }
                 }
                 Err(missing) => Some(missing),
             };
             // Drop abandoned allocations before releasing the OS lease.
             Some((hasher, missing, lease))
         })
-        .await?
-        .ok_or_else(|| anyhow!("TenQ setup for epoch {epoch} failed"))?;
+        .await?;
+        self.lifetime.ensure_open()?;
+        let (hasher, missing, _physical_lease) =
+            result.ok_or_else(|| anyhow!("TenQ setup for epoch {epoch} failed"))?;
         if hasher.is_full() {
             tracing::info!(
                 "TenQ dataset for epoch {epoch} ready after {} s",

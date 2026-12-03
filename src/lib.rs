@@ -399,6 +399,7 @@ async fn serve_open(
     stop.await;
     tracing::info!("stopping");
     let _ = stopping.send(true);
+    hub.work.stop_builds();
     background.join().await;
     hub.work.close().await?;
     let _verifiers = Arc::clone(&hub.verify)

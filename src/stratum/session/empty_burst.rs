@@ -104,7 +104,7 @@ where
     }
 
     pub(super) async fn finish_empty_burst(&mut self) -> Result<()> {
-        let Some(burst) = self.empty_burst.as_mut() else {
+        let Some(burst) = self.empty_burst.as_ref() else {
             return Ok(());
         };
         if !burst.first_committed {
@@ -112,7 +112,16 @@ where
             self.request_standby();
             return Ok(());
         }
-        let replacement = burst.replacement.take();
+        if self
+            .publish_burst_standby(burst.template, burst.job)
+            .await?
+        {
+            return Ok(());
+        }
+        let replacement = self
+            .empty_burst
+            .as_mut()
+            .and_then(|burst| burst.replacement.take());
         self.close_empty_burst();
         self.work = None;
         self.current_job = None;
@@ -121,6 +130,19 @@ where
         }
         self.request_work();
         self.fill().await
+    }
+
+    async fn publish_burst_standby(&mut self, template: Hash384, job: Hash384) -> Result<bool> {
+        if !self.standby.has_prepared() {
+            return Ok(false);
+        }
+        let Some(notice) = self.promote_standby(template, job, None, false) else {
+            return Ok(false);
+        };
+        self.empty_burst = None;
+        self.send(ServerMessage::Notify(notice)).await?;
+        self.request_standby();
+        Ok(true)
     }
 
     pub(in crate::stratum) async fn prefer_ready_burst_replacement(&mut self) -> Result<()> {
@@ -160,14 +182,15 @@ where
         let standby = self
             .empty_burst
             .as_ref()
-            .filter(|_| !first && !retargeted && self.standby.batches())
+            .filter(|_| {
+                !first && !retargeted && self.standby.batches() && !self.standby.has_prepared()
+            })
             .and_then(|burst| burst.replacement.clone());
-        let prepare_successor = standby.is_some();
         let updates = self.filler_while_recording(&accepted.job, true, retargeted);
         let request = self.accepted_work(&accepted, &key);
         let hub = self.hub;
         let recorded = hub.record_share(request, accepted.pending);
-        let result = if updates.is_some() || prepare_successor {
+        let result = if updates.is_some() || standby.is_some() {
             self.record_with_standby(recorded, updates, standby).await?
         } else {
             recorded.await
@@ -182,7 +205,7 @@ where
                 if prefetched {
                     self.cancel_replacement();
                 }
-                if prepare_successor {
+                if !first && self.standby.has_prepared() {
                     self.standby.discard();
                 }
                 if switched_cut {
@@ -215,13 +238,8 @@ where
             self.request_standby();
             return Ok(());
         }
-        if prepare_successor
-            && let Some(notice) = self.promote_standby(template, accepted.job.id, None, false)
-        {
-            self.empty_burst = None;
-            self.send(ServerMessage::Notify(notice)).await?;
-            self.request_standby();
-            return Ok(());
+        if !first && retargeted && self.standby.has_prepared() {
+            self.standby.discard();
         }
         let keep = prefetched && receipt.fresh && self.burst_is_current(&accepted.job);
         let burst = self

@@ -122,12 +122,24 @@ impl Hasher {
     }
 
     pub fn add_dataset(&mut self, threads: usize) -> Result<(), Missing> {
+        self.add_dataset_until(threads, || false).map(|_| ())
+    }
+
+    pub(crate) fn add_dataset_until(
+        &mut self,
+        threads: usize,
+        should_stop: impl Fn() -> bool + Sync,
+    ) -> Result<bool, Missing> {
         let bytes = tenq::dataset_words(self.profile).map_or(0, |words| words as u64 * 4);
-        self.dataset = Some(
-            build_dataset(self.profile, &self.cache, &self.seed, threads)
-                .ok_or(Missing::Allocation { bytes })?,
-        );
-        Ok(())
+        let dataset = build_dataset(self.profile, &self.cache, &self.seed, threads, &should_stop);
+        match dataset {
+            Some(dataset) => {
+                self.dataset = Some(dataset);
+                Ok(true)
+            }
+            None if should_stop() => Ok(false),
+            None => Err(Missing::Allocation { bytes }),
+        }
     }
 
     pub const fn is_full(&self) -> bool {
@@ -149,7 +161,16 @@ impl Hasher {
     }
 }
 
-fn build_dataset(profile: u32, cache: &[u32], seed: &[u8; 64], threads: usize) -> Option<Vec<u32>> {
+fn build_dataset(
+    profile: u32,
+    cache: &[u32],
+    seed: &[u8; 64],
+    threads: usize,
+    should_stop: &(impl Fn() -> bool + Sync),
+) -> Option<Vec<u32>> {
+    const ZERO_WORDS: usize = 2 * 1024 * 1024;
+    const CHECK_ITEMS: usize = 64;
+
     let profile = tenq::profile(profile)?;
     let words = profile.dataset_words();
     if cache.len() != profile.cache_words() {
@@ -157,9 +178,17 @@ fn build_dataset(profile: u32, cache: &[u32], seed: &[u8; 64], threads: usize) -
     }
     let items = words / tenq::ITEM_WORDS;
     let threads = threads.clamp(1, items);
+    if should_stop() {
+        return None;
+    }
     let mut dataset = Vec::new();
     dataset.try_reserve_exact(words).ok()?;
-    dataset.resize(words, 0);
+    while dataset.len() < words {
+        if should_stop() {
+            return None;
+        }
+        dataset.resize((dataset.len() + ZERO_WORDS).min(words), 0);
+    }
     let per_thread = items.div_ceil(threads) * tenq::ITEM_WORDS;
     std::thread::scope(|scope| {
         for (slot, chunk) in dataset.chunks_mut(per_thread).enumerate() {
@@ -167,12 +196,15 @@ fn build_dataset(profile: u32, cache: &[u32], seed: &[u8; 64], threads: usize) -
             scope.spawn(move || {
                 let (items, _) = chunk.as_chunks_mut::<{ tenq::ITEM_WORDS }>();
                 for (offset, item) in items.iter_mut().enumerate() {
+                    if offset.is_multiple_of(CHECK_ITEMS) && should_stop() {
+                        return;
+                    }
                     tenq::dataset_item(&profile, cache, seed, (first + offset) as u32, item);
                 }
             });
         }
     });
-    Some(dataset)
+    (!should_stop()).then_some(dataset)
 }
 
 #[cfg(test)]

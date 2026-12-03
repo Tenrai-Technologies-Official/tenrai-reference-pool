@@ -1,6 +1,9 @@
 use super::*;
 use crate::{db, test_support::temp_path};
-use std::process::Command;
+use std::{
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 async fn stop_db(opened: (db::Writer, db::Reader, std::thread::JoinHandle<()>)) {
     let (writer, reader, thread) = opened;
@@ -151,6 +154,81 @@ async fn close_drains_prefetch_and_rejects_new_setup_instead_of_detaching_it() {
     closing.await.unwrap().unwrap();
     assert!(!hashers.lifetime.prefetch_running());
     assert!(hashers.epochs().is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_a_dataset_drains_the_worker_without_installing_partial_work() {
+    let path = temp_path("pool-cancelled-dataset").with_extension("sqlite");
+    let opened = db::open(&path).unwrap();
+    let hashers = Arc::new(Hashers::new(
+        profile_for(Network::Development),
+        CHAIN,
+        TenQMode::Full,
+        1,
+        false,
+        opened.0.process_lease().unwrap(),
+    ));
+    let light = hashers.ensure(0).await.unwrap();
+    let lifetime = Arc::clone(&hashers.lifetime);
+    let lease = lifetime.begin().await.unwrap();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, paused) = std::sync::mpsc::channel();
+    let gate = Mutex::new(Some((entered, paused)));
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut hasher = light.reuse_cache();
+        hasher.bind_process_owner(lease.process_owner());
+        let builder = std::thread::current().id();
+        let checks = AtomicUsize::new(0);
+        let completed = hasher
+            .add_dataset_until(1, || {
+                if std::thread::current().id() != builder
+                    && checks.fetch_add(1, Ordering::Relaxed) == 1
+                {
+                    let (entered, paused) = gate.lock().unwrap().take().unwrap();
+                    let _ = entered.send(());
+                    paused.recv().unwrap();
+                }
+                lifetime.closed()
+            })
+            .unwrap();
+        let full = hasher.is_full();
+        drop(hasher);
+        drop(lease);
+        (completed, full, checks.into_inner())
+    });
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let closing = {
+        let hashers = Arc::clone(&hashers);
+        tokio::spawn(async move { hashers.close().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hashers.lifetime.closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_db(opened).await;
+    assert!(!closing.is_finished());
+    assert!(db::open(&path).is_err());
+    release.send(()).unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed, (false, false, 2));
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(hashers.epochs().is_empty());
+    drop(hashers);
+    stop_db(db::open(&path).unwrap()).await;
+    remove(&path);
 }
 
 #[tokio::test]
