@@ -229,7 +229,7 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
                     }
                 }
                 if !fresh {
-                    tokio::time::sleep(OUTBOX_IDLE).await;
+                    hub.writer.wait_for_outbox(slot, workers, OUTBOX_IDLE).await;
                 }
             }
         }));

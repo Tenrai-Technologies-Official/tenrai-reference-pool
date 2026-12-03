@@ -4,8 +4,9 @@ use crate::{
     db::{
         self,
         accepted::{
-            ReplayReceipt,
+            FoundWork, ReplayReceipt,
             pending::{MAX_PENDING_WORK, Refused},
+            read,
             tests::request,
         },
     },
@@ -160,6 +161,108 @@ async fn intake_identity_capacity_and_duplicate_claims_are_bounded_without_evict
         .unwrap();
     remove(&path);
 }
+#[tokio::test]
+async fn only_committed_fresh_blocks_wake_their_outbox_slot() {
+    let path = temp_path("outbox-commit-wake").with_extension("sqlite");
+    let (writer, reader, thread) = db::open(&path).unwrap();
+    let control = db::connect(&path, false).unwrap();
+    let enqueue = |number| {
+        let mut work = request(number, Mode::Pplns, "owner");
+        work.found = Some(FoundWork {
+            header: work.header,
+            body_hex: "00".into(),
+            height: 10,
+            window_end: work.window_end,
+            network_difficulty: 1000,
+            window_work: 1000,
+            fee_bps: 100,
+        });
+        let lease = writer
+            .claim_work(work.job_id, work.header[248..280].try_into().unwrap())
+            .unwrap();
+        let permit = Arc::new(Arc::clone(&writer.accepting).try_acquire_owned().unwrap());
+        let (done, answer) = oneshot::channel();
+        writer
+            .sender
+            .try_send(Op::AcceptWork {
+                request: Box::new(work),
+                permit,
+                pending: Some(lease),
+                done,
+            })
+            .unwrap_or_else(|_| panic!("empty writer queue"));
+        answer
+    };
+
+    let quiet = Duration::from_millis(20);
+    control.execute_batch("BEGIN IMMEDIATE").unwrap();
+    drop(enqueue(1));
+    assert!(!writer.wait_for_outbox(1, CANDIDATE_WORKERS, quiet).await);
+    assert!(
+        reader
+            .read(|c| read::fresh_payloads(c, 1, CANDIDATE_WORKERS, 11))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let committed_at = Instant::now();
+    control.execute_batch("COMMIT").unwrap();
+    assert!(
+        writer
+            .wait_for_outbox(1, CANDIDATE_WORKERS, Duration::from_secs(2))
+            .await
+    );
+    println!(
+        "outbox wake after releasing the writer: {:?}",
+        committed_at.elapsed()
+    );
+    let page = reader
+        .read(|c| read::fresh_payloads(c, 1, CANDIDATE_WORKERS, 11))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|payload| payload.block.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(!writer.wait_for_outbox(0, CANDIDATE_WORKERS, quiet).await);
+    assert!(!writer.wait_for_outbox(1, CANDIDATE_WORKERS, quiet).await);
+
+    let duplicate = enqueue(1).await.unwrap().unwrap();
+    assert!(!duplicate.fresh);
+    assert_eq!(duplicate.block.unwrap().id, 1);
+    assert!(!writer.wait_for_outbox(1, CANDIDATE_WORKERS, quiet).await);
+
+    control
+        .execute_batch(
+            "CREATE TRIGGER fail_found_receipt BEFORE INSERT ON accepted_work
+         BEGIN SELECT RAISE(ROLLBACK,'injected receipt rollback'); END;",
+        )
+        .unwrap();
+    assert!(!matches!(enqueue(2).await, Ok(Ok(_))));
+    writer.flush().await;
+    assert!(!writer.wait_for_outbox(2, CANDIDATE_WORKERS, quiet).await);
+    let remaining = reader
+        .read(|c| {
+            c.query_row("SELECT COUNT(*) FROM found_payload", [], |row| {
+                row.get::<_, u64>(0)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining, 1);
+
+    drop(control);
+    writer.shutdown().await.unwrap();
+    drop(reader);
+    drop(writer);
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    remove(&path);
+}
+
 fn remove(path: &std::path::Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();

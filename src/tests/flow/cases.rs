@@ -986,7 +986,10 @@ async fn ready_batch(rig: &Rig, count: usize) -> (Client, Vec<Value>) {
             Some(row) => row,
             None => client.read().await,
         };
-        if row["method"] == "mining.standby" {
+        if row["method"] == "mining.notify" && row["params"]["job_id"] != jobs[0]["job_id"] {
+            jobs.truncate(1);
+            jobs[0] = row["params"].clone();
+        } else if row["method"] == "mining.standby" {
             assert_eq!(row["params"]["replaces"], jobs.last().unwrap()["job_id"]);
             assert_eq!(row["params"]["batchable"], true);
             jobs.push(row["params"]["job"].clone());

@@ -1,5 +1,5 @@
 use super::{BlockIds, BlockStatus, PayoutStatus, Reader, int, put_setting};
-use crate::{chain::Hash384, config::Mode};
+use crate::{CANDIDATE_WORKERS, chain::Hash384, config::Mode};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
@@ -10,7 +10,9 @@ use std::{
     thread::{self, Thread},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc, oneshot};
+
+type OutboxSignals = [Notify; CANDIDATE_WORKERS];
 
 const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 8_192;
@@ -214,6 +216,7 @@ pub struct Writer {
     telemetry: telemetry::Budget,
     block_trimming: Arc<Mutex<()>>,
     commit_timings: Arc<commit_timing::CommitTimings>,
+    outbox: Arc<OutboxSignals>,
     _checkpoint: std::sync::Arc<super::checkpoint::Owner>,
 }
 
@@ -234,11 +237,13 @@ impl Writer {
         let worker_checkpoint = std::sync::Arc::clone(&checkpoint);
         let commit_timings = Arc::new(commit_timing::CommitTimings::default());
         let worker_timings = Arc::clone(&commit_timings);
+        let outbox = Arc::<OutboxSignals>::default();
+        let worker_outbox = Arc::clone(&outbox);
         let thread = std::thread::Builder::new()
             .name("pool-db".into())
             .spawn(move || {
                 let _checkpoint = worker_checkpoint;
-                run(connection, receiver, &ids, &worker_timings);
+                run(connection, receiver, &ids, &worker_timings, &worker_outbox);
             })?;
         Ok((
             Self {
@@ -253,6 +258,7 @@ impl Writer {
                 telemetry: telemetry::Budget::default(),
                 block_trimming: Arc::default(),
                 commit_timings,
+                outbox,
                 _checkpoint: checkpoint,
             },
             thread,
@@ -345,6 +351,21 @@ impl Writer {
         Ok(removed)
     }
 
+    pub(crate) async fn wait_for_outbox(
+        &self,
+        slot: usize,
+        workers: usize,
+        fallback: Duration,
+    ) -> bool {
+        if workers != CANDIDATE_WORKERS {
+            tokio::time::sleep(fallback).await;
+            return false;
+        }
+        tokio::time::timeout(fallback, self.outbox[slot].notified())
+            .await
+            .is_ok()
+    }
+
     pub fn queued(&self) -> usize {
         self.sender.max_capacity() - self.sender.capacity()
     }
@@ -363,6 +384,7 @@ fn run(
     mut receiver: mpsc::Receiver<Op>,
     ids: &BlockIds,
     timings: &commit_timing::CommitTimings,
+    outbox: &OutboxSignals,
 ) {
     let waker = Waker::from(Arc::new(WriterWake(thread::current())));
     let mut context = Context::from_waker(&waker);
@@ -397,7 +419,7 @@ fn run(
             receiver.close();
         }
         let gather = started.elapsed();
-        commit_with_gather(&mut connection, batch, ids, gather, timings);
+        commit_with_gather(&mut connection, batch, ids, gather, timings, outbox);
         if stopping {
             return;
         }
@@ -442,7 +464,14 @@ struct BlockRows {
 
 #[cfg(test)]
 fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
-    commit_with_gather(connection, batch, ids, Duration::ZERO, &Default::default());
+    commit_with_gather(
+        connection,
+        batch,
+        ids,
+        Duration::ZERO,
+        &Default::default(),
+        &Default::default(),
+    );
 }
 
 fn commit_with_gather(
@@ -451,6 +480,7 @@ fn commit_with_gather(
     ids: &BlockIds,
     gather: Duration,
     timings: &commit_timing::CommitTimings,
+    outbox: &OutboxSignals,
 ) {
     let started = Instant::now();
     let count = batch.len();
@@ -526,7 +556,16 @@ fn commit_with_gather(
         Ok(())
     })();
     if result.is_ok() {
+        let mut ready = [false; CANDIDATE_WORKERS];
+        for (_, id) in &rows.added {
+            ready[id.rem_euclid(CANDIDATE_WORKERS as i64) as usize] = true;
+        }
         ids.change(rows.added, rows.removed);
+        for (signal, ready) in outbox.iter().zip(ready) {
+            if ready {
+                signal.notify_one();
+            }
+        }
     }
     let failed = result.as_ref().err().map(|error| format!("{error:#}"));
     if let Some(error) = &failed {
