@@ -6,7 +6,7 @@ use crate::{
     config::{PayoutSettings, format_trai},
     db::{Op, PayoutStatus, Reader, Writer, now_millis, read},
     node::TransactionStatus,
-    wallet::{Wallet, WalletError},
+    wallet::{RequestScope, Wallet, WalletError},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -48,6 +48,14 @@ pub struct ReviewState {
     after: i64,
     through: i64,
     compound_requested: bool,
+    liquidity_goal: Option<LiquidityGoal>,
+}
+
+#[derive(Clone)]
+struct LiquidityGoal {
+    amount: u64,
+    inputs: usize,
+    scope: RequestScope,
 }
 
 const REVIEW_LOG_IDS: usize = 1024;
@@ -247,6 +255,9 @@ impl Payouts {
 
     /// Pay the largest balances within the available output budget.
     async fn round(&self) -> Result<()> {
+        if let Ok(mut review) = self.unresolved.lock() {
+            review.liquidity_goal = None;
+        }
         let limits = self
             .node
             .transaction_manifest()
@@ -313,6 +324,17 @@ impl Payouts {
             };
             let largest = self.wallet.largest_outputs(inputs).await.ok();
             let budget = available.saturating_sub(parked);
+            if sent == 0 {
+                self.remember_liquidity_goal(
+                    payable
+                        .iter()
+                        .map(|(_, address, amount)| (address.as_str(), *amount)),
+                    inputs,
+                    budget,
+                    largest,
+                    &admission.scope,
+                );
+            }
             let coverable = largest.unwrap_or(budget).min(budget);
             let mut items = fit(
                 batch,
@@ -399,6 +421,36 @@ impl Payouts {
             paid.extend(miners);
         }
         Ok(())
+    }
+
+    fn remember_liquidity_goal<'a>(
+        &self,
+        mut payable: impl Iterator<Item = (&'a str, u64)>,
+        inputs: usize,
+        budget: u64,
+        largest: Option<u64>,
+        scope: &RequestScope,
+    ) {
+        let Some(largest) = largest else { return };
+        let fee = if self.settings.fee_payer == FeePayer::Miners {
+            0
+        } else {
+            self.settings.fee_max.unwrap_or(FEE_RESERVE)
+        };
+        let amount = payable.find_map(|(address, amount)| {
+            let goal = amount.checked_add(fee)?;
+            (goal > largest
+                && goal <= budget
+                && valid_payout_address(address, self.network, &self.pool_address))
+            .then_some(goal)
+        });
+        if let Ok(mut review) = self.unresolved.lock() {
+            review.liquidity_goal = amount.map(|amount| LiquidityGoal {
+                amount,
+                inputs,
+                scope: scope.clone(),
+            });
+        }
     }
 
     async fn available_before_payout(&self) -> Result<u64, WalletError> {
@@ -732,10 +784,41 @@ impl Payouts {
                 return;
             }
         }
-        let requested = self
+        let (requested, goal) = self
             .unresolved
             .lock()
-            .is_ok_and(|review| review.compound_requested);
+            .map(|review| (review.compound_requested, review.liquidity_goal.clone()))
+            .unwrap_or_default();
+        if let Some(goal) = goal
+            && self.settings.enabled
+            && status.compound_for_payout
+            && status.compound_open_limit
+        {
+            let scope = &goal.scope;
+            let same_scope = status.durable_request_ids
+                && status.network == self.network.name()
+                && status.chain_id == scope.chain_id
+                && status.account == Some(scope.account)
+                && status.request_archive_id.as_deref() == Some(scope.archive_id.as_str());
+            let result = if same_scope {
+                if open > 0 {
+                    return;
+                }
+                self.compound_toward(goal).await
+            } else {
+                Ok(false)
+            };
+            if matches!(result, Ok(true)) {
+                return;
+            }
+            if let Ok(mut review) = self.unresolved.lock() {
+                review.liquidity_goal = None;
+            }
+            if let Err(error) = result {
+                tracing::debug!("cannot prepare liquidity for the next payout: {error:#}");
+                return;
+            }
+        }
         if (outputs <= self.settings.compound_above && !requested)
             || open >= self.settings.compound_open
         {
@@ -767,6 +850,27 @@ impl Payouts {
             }
             Err(error) => tracing::debug!("cannot compound: {error}"),
         }
+    }
+
+    async fn compound_toward(&self, goal: LiquidityGoal) -> Result<bool> {
+        if self.wallet.largest_outputs(goal.inputs).await? >= goal.amount {
+            return Ok(true);
+        }
+        let count = self
+            .wallet
+            .compound(
+                &self.settings.fee,
+                Some(self.settings.compound_open),
+                Some(goal.amount),
+            )
+            .await?;
+        if count > 0 {
+            tracing::info!(
+                "prepared {count} compounds toward {} TRAI of payout liquidity",
+                format_trai(goal.amount)
+            );
+        }
+        Ok(count > 0)
     }
 
     async fn compound_for_payout(&self) -> Result<()> {
@@ -835,6 +939,10 @@ pub fn verdict(
     }
 }
 
+fn valid_payout_address(address: &str, network: Network, pool_address: &str) -> bool {
+    address != pool_address && parse_address(address, network).is_ok()
+}
+
 pub fn payable_to(
     payable: Vec<(u32, String, u64)>,
     network: Network,
@@ -844,7 +952,7 @@ pub fn payable_to(
     let payable = payable
         .into_iter()
         .filter(|(_, address, _)| {
-            let valid = address != pool_address && parse_address(address, network).is_ok();
+            let valid = valid_payout_address(address, network, pool_address);
             if !valid {
                 refused.push(format!("{address:?}"));
             }

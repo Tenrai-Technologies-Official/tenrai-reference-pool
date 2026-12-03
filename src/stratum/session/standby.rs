@@ -3,9 +3,10 @@ use super::{
     ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work, next_work,
     target_for,
 };
-use crate::db::accepted::{AcceptanceError, AcceptedReceipt, AcceptedWork, pending::WorkLease};
+use crate::db::accepted::AcceptanceError;
 use std::{
     collections::{BTreeSet, VecDeque},
+    future::Future,
     sync::Arc,
 };
 
@@ -168,13 +169,10 @@ where
         (self.standby.pending.is_some(), armed_for_block)
     }
 
-    pub(in crate::stratum) async fn record_with_standby(
+    pub(in crate::stratum) async fn record_with_standby<T>(
         &mut self,
-        request: AcceptedWork,
-        pending: Arc<WorkLease>,
-    ) -> Result<Result<AcceptedReceipt, AcceptanceError>> {
-        let hub = self.hub;
-        let recorded = hub.record_share(request, pending);
+        recorded: impl Future<Output = Result<T, AcceptanceError>>,
+    ) -> Result<Result<T, AcceptanceError>> {
         tokio::pin!(recorded);
         while self.standby.pending.is_some() {
             tokio::select! {

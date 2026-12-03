@@ -64,6 +64,7 @@ struct Chain {
     leased: bool,
     duplicate_next_template: bool,
     next_empty_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    empty_templates_before_pause: usize,
     next_transaction_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     transaction_templates: u64,
     submit_busy: bool,
@@ -251,7 +252,12 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
         let issue = chain.templates - u64::from(std::mem::take(&mut chain.duplicate_next_template));
         let leased = chain.leased && max_transactions > 0;
         let pause = if max_transactions == 0 {
-            chain.next_empty_template.take()
+            if chain.empty_templates_before_pause == 0 {
+                chain.next_empty_template.take()
+            } else {
+                chain.empty_templates_before_pause -= 1;
+                None
+            }
         } else {
             chain.transaction_templates += 1;
             chain.next_transaction_template.take()

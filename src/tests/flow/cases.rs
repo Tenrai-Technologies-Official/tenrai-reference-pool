@@ -569,6 +569,107 @@ async fn native_standby_batch_commits_ordered_proofs_before_acknowledging() {
     check_native_standby_window(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_batch_delivers_standby_during_commit() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+    let (requested, request) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    {
+        let mut chain = rig.node.chain.lock().unwrap();
+        chain.empty_templates_before_pause = 1;
+        chain.next_empty_template = Some((requested, paused));
+    }
+    let active = client.job.clone().unwrap();
+    let nonce = client.share_nonce();
+    assert_eq!(
+        client
+            .call(
+                "mining.submit",
+                json!(["rig", active["job_id"], hex::encode(nonce)])
+            )
+            .await["result"],
+        true
+    );
+    let first_offer = client.read().await;
+    assert_eq!(first_offer["method"], "mining.standby");
+    assert_eq!(first_offer["params"]["replaces"], active["job_id"]);
+    let standby = first_offer["params"]["job"].clone();
+    tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+
+    let (first, first_block) = client.block_proof(&active, 0);
+    let (second, second_block) = client.block_proof(&standby, 0);
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let batch = json!({"id": 8600, "method": "mining.submit_batch", "params": [
+        [8600, active["job_id"], hex::encode(first)],
+        [8601, standby["job_id"], hex::encode(second)],
+    ]})
+    .to_string()
+        + "\n";
+    client.writer.write_all(batch.as_bytes()).await.unwrap();
+    let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
+    let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
+    until("the batch waiting for commit", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        text.lines()
+            .any(|line| line == "tenrai_pool_acceptances_in_flight 2")
+            .then_some(())
+    })
+    .await;
+
+    let started = tokio::time::Instant::now();
+    release.send(()).unwrap();
+    let unlock = started + Duration::from_millis(150);
+    let early = tokio::time::timeout_at(unlock, client.read()).await.ok();
+    let lead_time = early.as_ref().map(|_| started.elapsed());
+    if let Some(message) = &early {
+        assert_eq!(message["method"], "mining.standby");
+        assert_eq!(message["params"]["replaces"], standby["job_id"]);
+    }
+    tokio::time::sleep_until(unlock).await;
+    let candidates = rig.node.candidates();
+    assert!(!candidates.contains(&first_block));
+    assert!(!candidates.contains(&second_block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+
+    let mut accepted = [false; 2];
+    let mut confirmed = 0;
+    while !accepted[1] || (early.is_some() && confirmed < 2) {
+        let message = client.read().await;
+        if let Some(id) = message["id"].as_u64() {
+            assert!((8600..=8601).contains(&id));
+            assert_eq!(message["result"], true, "{message}");
+            accepted[(id - 8600) as usize] = true;
+        } else if message["method"] == "mining.notify" {
+            assert!(accepted[confirmed]);
+            let expected = if confirmed == 0 {
+                &standby
+            } else {
+                &early.as_ref().unwrap()["params"]["job"]
+            };
+            assert_eq!(&message["params"], expected);
+            confirmed += 1;
+        }
+    }
+    until("both durable blocks delivered", async || {
+        let candidates = rig.node.candidates();
+        (candidates.contains(&first_block) && candidates.contains(&second_block)).then_some(())
+    })
+    .await;
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+    println!("standby delivery within 150 ms commit hold: {lead_time:?}");
+    assert!(lead_time.is_some());
+}
+
 async fn check_native_standby_window(batch: bool) {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

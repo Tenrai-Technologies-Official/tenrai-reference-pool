@@ -13,6 +13,9 @@ struct Daemon {
     supports_payout_compound: bool,
     preflight: Option<Preflight>,
     pending_sends: u64,
+    outputs: u64,
+    largest_output: Option<String>,
+    targeted_compound_has_work: bool,
     compounds_open: Option<u64>,
     executable_compounds_open: Option<u64>,
     calls: Vec<Value>,
@@ -51,6 +54,9 @@ async fn serving_archive(
         supports_payout_compound: false,
         preflight: None,
         pending_sends: 0,
+        outputs: 9,
+        largest_output: None,
+        targeted_compound_has_work: true,
         compounds_open: Some(0),
         executable_compounds_open: None,
         calls: Vec::new(),
@@ -71,7 +77,7 @@ async fn serving_archive(
                 let result = match request["method"].as_str().unwrap() {
                     "status" => {
                         let mut status = json!({"network":"development","chain_id":daemon.chain,
-                            "live":true,"outputs":9,"pending_sends":daemon.pending_sends,
+                            "live":true,"outputs":daemon.outputs,"pending_sends":daemon.pending_sends,
                             "durable_request_ids":true,
                             "request_archive_id":daemon.archive,"account":daemon.account,
                             "send_many_preflight_deferral":daemon.supports_deferral,
@@ -90,12 +96,24 @@ async fn serving_archive(
                         }
                         Some(Ok(status))
                     }
-                    "outputs" => Some(Ok(json!({"snapshot_complete":true,"outputs":[]}))),
+                    "outputs" => {
+                        let outputs = daemon
+                            .largest_output
+                            .iter()
+                            .map(|amount| json!({"amount":amount}))
+                            .collect::<Vec<_>>();
+                        Some(Ok(json!({"snapshot_complete":true,"outputs":outputs})))
+                    }
                     "compound" => {
-                        if request["params"]["payout_amount"].is_string() {
-                            daemon.executable_compounds_open = Some(1);
+                        let targeted = request["params"]["payout_amount"].is_string();
+                        if targeted && !daemon.targeted_compound_has_work {
+                            Some(Ok(json!({"transactions":[]})))
+                        } else {
+                            if targeted {
+                                daemon.executable_compounds_open = Some(1);
+                            }
+                            Some(Ok(json!({"transactions":[{}]})))
                         }
-                        Some(Ok(json!({"transactions":[{}]})))
                     }
                     "send_many" => {
                         let parameters = &request["params"];
@@ -985,4 +1003,136 @@ async fn overflowing_or_unstorable_recipient_totals_cannot_post_or_mark_attempte
     drop(payouts);
     writer.join().unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded() {
+    const ATOMS: u64 = 100_000_000;
+    let path = test_support::temp_path("crowded-payout-goal").with_extension("sqlite");
+    let journal = test_support::temp_path("crowded-payout-journal").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.supports_compound_limit = true;
+        state.supports_payout_compound = true;
+        state.outputs = 5_550_000;
+        state.executable_compounds_open = Some(10);
+    }
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.compound_above = 1_000;
+    payouts.settings.compound_open = 128;
+    let payable = test_support::address(2);
+    let scope = RequestScope {
+        archive_id: "69".repeat(32),
+        account: 0,
+        chain_id: test_support::CHAIN.to_hex(),
+    };
+    payouts.remember_liquidity_goal(
+        [
+            (payable.as_str(), 400_000 * ATOMS),
+            (payouts.pool_address.as_str(), 72_000 * ATOMS),
+            ("invalid-address", 65_000 * ATOMS),
+            (payable.as_str(), 62_000 * ATOMS),
+            (payable.as_str(), 48_000 * ATOMS),
+        ]
+        .into_iter(),
+        8,
+        304_000 * ATOMS,
+        Some(1_096 * ATOMS),
+        &scope,
+    );
+    payouts.compound().await;
+    {
+        let mut state = daemon.lock().unwrap();
+        assert_eq!(state.calls.len(), 1);
+        assert_eq!(state.calls[0]["method"], "status");
+        state.executable_compounds_open = Some(0);
+    }
+    payouts.compound().await;
+    payouts.compound().await;
+    {
+        let mut state = daemon.lock().unwrap();
+        let compounds = state
+            .calls
+            .iter()
+            .filter(|call| call["method"] == "compound")
+            .collect::<Vec<_>>();
+        assert_eq!(compounds.len(), 1);
+        assert_eq!(
+            compounds[0]["params"]["payout_amount"],
+            format_trai(62_000 * ATOMS + FEE_RESERVE)
+        );
+        assert_eq!(compounds[0]["params"]["max_open_transactions"], 128);
+        assert!(
+            state
+                .calls
+                .iter()
+                .any(|call| call["method"] == "outputs" && call["params"]["largest"] == 8)
+        );
+        state.executable_compounds_open = Some(0);
+        state.largest_output = Some(format_trai(62_000 * ATOMS + FEE_RESERVE));
+        state.calls.clear();
+    }
+    payouts.compound().await;
+    {
+        let mut state = daemon.lock().unwrap();
+        assert_eq!(state.calls.len(), 2);
+        assert_eq!(state.calls[1]["method"], "outputs");
+        state.largest_output = None;
+        state.targeted_compound_has_work = false;
+        state.calls.clear();
+    }
+    payouts.compound().await;
+    {
+        let state = daemon.lock().unwrap();
+        let compounds = state
+            .calls
+            .iter()
+            .filter(|call| call["method"] == "compound")
+            .collect::<Vec<_>>();
+        assert_eq!(compounds.len(), 2);
+        assert!(compounds[0]["params"]["payout_amount"].is_string());
+        assert!(compounds[1]["params"].get("payout_amount").is_none());
+        assert_eq!(compounds[1]["params"]["max_open_transactions"], 128);
+    }
+    assert!(payouts.unresolved.lock().unwrap().liquidity_goal.is_none());
+    payouts.remember_liquidity_goal(
+        [(payable.as_str(), 62_000 * ATOMS)].into_iter(),
+        8,
+        304_000 * ATOMS,
+        Some(1_096 * ATOMS),
+        &scope,
+    );
+    {
+        let mut state = daemon.lock().unwrap();
+        state.archive = "70".repeat(32);
+        state.targeted_compound_has_work = true;
+        state.calls.clear();
+    }
+    payouts.compound().await;
+    {
+        let state = daemon.lock().unwrap();
+        let compounds = state
+            .calls
+            .iter()
+            .filter(|call| call["method"] == "compound")
+            .collect::<Vec<_>>();
+        assert_eq!(compounds.len(), 1);
+        assert!(compounds[0]["params"].get("payout_amount").is_none());
+        assert!(state.calls.iter().all(|call| call["method"] != "outputs"));
+    }
+    assert!(payouts.unresolved.lock().unwrap().liquidity_goal.is_none());
+    assert!(
+        payouts
+            .reader
+            .read(read::open_payouts)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
 }

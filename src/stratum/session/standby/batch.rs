@@ -203,7 +203,15 @@ where
                 )
             })
             .unzip();
-        let receipts = match self.hub.writer.accept_batch(work).await {
+        let hub = self.hub;
+        let recorded = async {
+            let receipts = hub.writer.accept_batch(work).await?;
+            for ((_, job), receipt) in jobs.iter().zip(&receipts) {
+                hub.record_committed(key, Some(job.work.template.network_difficulty()), receipt);
+            }
+            Ok(receipts)
+        };
+        let receipts = match self.record_with_standby(recorded).await? {
             Ok(receipts) => receipts,
             Err(AcceptanceError::Busy) => {
                 self.jobs.release(first_job, first_nonce);
@@ -215,21 +223,16 @@ where
                 bail!("batch outcome unknown; reconnect and retry the same proofs: {error}");
             }
         };
-        self.finish_batch(key, jobs, receipts, retargeted).await
+        self.finish_batch(jobs, receipts, retargeted).await
     }
 
     async fn finish_batch(
         &mut self,
-        key: &WorkerKey,
         jobs: Vec<(BlockSubmission, Job)>,
         receipts: Vec<AcceptedReceipt>,
         retargeted: bool,
     ) -> Result<()> {
         let count = receipts.len();
-        for ((_, job), receipt) in jobs.iter().zip(&receipts) {
-            self.hub
-                .record_committed(key, Some(job.work.template.network_difficulty()), receipt);
-        }
         let mut jobs = jobs.into_iter();
         for (index, receipt) in receipts.into_iter().enumerate() {
             let (proof, job) = jobs.next().expect("each receipt has a checked proof");

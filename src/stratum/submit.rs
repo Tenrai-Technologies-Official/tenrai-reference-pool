@@ -75,10 +75,12 @@ where
                     && delivered.is_none()
                     && self.request_replacement(template.id);
                 let request = self.accepted_work(&accepted, &key);
+                let hub = self.hub;
+                let recorded = hub.record_share(request, accepted.pending);
                 let receipt = if refill {
-                    self.record_with_standby(request, accepted.pending).await?
+                    self.record_with_standby(recorded).await?
                 } else {
-                    self.hub.record_share(request, accepted.pending).await
+                    recorded.await
                 };
                 if prefetched && receipt.is_err() {
                     self.cancel_replacement();
