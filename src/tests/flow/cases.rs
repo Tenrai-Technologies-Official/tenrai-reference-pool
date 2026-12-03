@@ -786,6 +786,164 @@ async fn idle_burst_receives_verified_new_cut_work_during_an_old_commit() {
     check_verified_new_cut_work_during_an_old_commit(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_leased_work_can_advance_to_a_verified_cut_during_commit() {
+    check_leased_work_during_commit(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_leased_work_waits_for_the_original_commit() {
+    check_leased_work_during_commit(false).await;
+}
+
+async fn check_leased_work_during_commit(native: bool) {
+    let rig = rig().await;
+    rig.node.chain.lock().unwrap().leased = true;
+    let (stop, pool) = start(&rig.config);
+    until("the event stream", async || {
+        (rig.node.subscriptions() > 0).then_some(())
+    })
+    .await;
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    if native {
+        assert_eq!(
+            client.call("mining.enable_standby", json!([6, true])).await["result"],
+            true
+        );
+    }
+    let old = client.job.clone().unwrap();
+    assert!(
+        old["header"]
+            .as_str()
+            .unwrap()
+            .contains(&LEASED_ROOT.to_hex())
+    );
+    assert!(old["block_quota"].is_null());
+    let height = old["registration_height"].as_u64().unwrap();
+    let (nonce, old_block) = client.block_proof(&old, 0);
+    let old_proof = json!(["rig", old["job_id"], hex::encode(nonce)]);
+
+    let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
+    let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let first = client.send("mining.submit", old_proof.clone()).await;
+    until("the leased acceptance in flight", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        text.lines()
+            .any(|line| line == "tenrai_pool_acceptances_in_flight 1")
+            .then_some(())
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), async {
+            loop {
+                let frame = client.read().await;
+                if frame["id"] == first || frame["method"] == "mining.notify" {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "the same cut must keep the original job and hold its receipt"
+    );
+
+    rig.node.cut(&[]);
+    let row = format!("tenrai_pool_node_height {height}");
+    until("the verified successor cut", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        text.lines().any(|line| line == row).then_some(())
+    })
+    .await;
+    let verified = Instant::now();
+    let early = tokio::time::timeout(Duration::from_millis(450), async {
+        loop {
+            let frame = client.read().await;
+            assert_ne!(frame["id"], first, "the old receipt must await the commit");
+            if frame["method"] == "mining.notify" {
+                assert_eq!(frame["params"]["registration_height"], height + 1);
+                assert!(
+                    !frame["params"]["header"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&LEASED_ROOT.to_hex())
+                );
+                assert!(frame["params"]["block_quota"].is_null());
+                break frame["params"].clone();
+            }
+        }
+    })
+    .await
+    .ok();
+    let before_commit = early.as_ref().map(|_| verified.elapsed());
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let shares = |db: &rusqlite::Connection| -> u64 {
+        db.query_row("SELECT COUNT(*) FROM shares", [], |record| record.get(0))
+            .unwrap()
+    };
+    assert_eq!(shares(&read), 0);
+    assert!(!rig.node.candidates().contains(&old_block));
+
+    let mut next = None;
+    if let Some(job) = early {
+        let (nonce, block) = client.block_proof(&job, 0);
+        let proof = json!(["rig", job["job_id"], hex::encode(nonce)]);
+        let id = client.send("mining.submit", proof.clone()).await;
+        next = Some((id, proof, block));
+    }
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    loop {
+        let frame = client.read().await;
+        if frame["id"] == first {
+            assert_eq!(frame["result"], true);
+            break;
+        }
+        assert!(!next.as_ref().is_some_and(|(id, _, _)| frame["id"] == *id));
+    }
+    if let Some((id, proof, block)) = &next {
+        assert_ne!(*block, old_block);
+        loop {
+            let frame = client.read().await;
+            if frame["id"] == *id {
+                assert_eq!(frame["result"], true);
+                break;
+            }
+        }
+        assert_eq!(
+            client.call("mining.submit", proof.clone()).await["result"],
+            true
+        );
+    }
+    assert_eq!(
+        client.call("mining.submit", old_proof).await["result"],
+        true
+    );
+    let next_nonce = u64::from_le_bytes(nonce[..8].try_into().unwrap()) + 1;
+    let (stale_nonce, stale_block) = client.block_proof(&old, next_nonce);
+    let stale = json!(["rig", old["job_id"], hex::encode(stale_nonce)]);
+    assert_eq!(client.call("mining.submit", stale).await["error"][0], 21);
+    assert_eq!(shares(&read), if next.is_some() { 2 } else { 1 });
+    until("the committed work reaches the node", async || {
+        let blocks = rig.node.candidates();
+        (blocks.contains(&old_block)
+            && next
+                .as_ref()
+                .is_none_or(|(_, _, block)| blocks.contains(block)))
+        .then_some(())
+    })
+    .await;
+    assert!(!rig.node.candidates().contains(&stale_block));
+    drop(read);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+
+    println!("leased job next-cut notification before commit: {before_commit:?}");
+    assert_eq!(before_commit.is_some(), native);
+}
+
 async fn check_verified_new_cut_work_during_an_old_commit(idle_burst: bool) {
     let rig = rig().await;
     rig.node.chain.lock().unwrap().report_idle_mempool = idle_burst;

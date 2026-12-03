@@ -179,7 +179,7 @@ where
         (block
             && !retargeted
             && self.current_job == Some(job.id)
-            && job.work.template.transactions == 0
+            && (job.work.template.transactions == 0 || self.transaction_standby_enabled())
             && (self.is_empty_burst_job(job.id)
                 || (self.standby.batches() && self.pending_work.is_none())))
         .then(|| self.hub.work.filler_updates())
