@@ -18,7 +18,7 @@ fn found(connection: &Connection) {
 }
 
 fn prepare(transaction: &Transaction<'_>, amount: u64) -> Result<(i64, String)> {
-    create_payout(transaction, "money-", &[(1, amount)], 1)
+    create_payout(transaction, "money-", &[(1, amount)], None, 1)
 }
 
 #[test]

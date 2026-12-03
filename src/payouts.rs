@@ -131,14 +131,11 @@ impl Payouts {
                     }
                 }
             }
-            let open = match self.settle().await {
-                Ok(open) => open,
-                Err(error) => {
-                    tracing::warn!("cannot check open payouts: {error:#}");
-                    continue;
-                }
-            };
-            if self.settings.enabled && open == 0 && Instant::now() >= next_round {
+            if let Err(error) = self.settle().await {
+                tracing::warn!("cannot check open payouts: {error:#}");
+                continue;
+            }
+            if self.settings.enabled && Instant::now() >= next_round {
                 next_round = Instant::now() + self.settings.interval;
                 if let Err(error) = self.round().await {
                     tracing::warn!("payout round stopped: {error:#}");
@@ -241,7 +238,6 @@ impl Payouts {
                 break;
             }
         }
-        // Any prepared payout blocks a new round, including rows on later pages.
         let prepared = self.reader.read(read::has_prepared_payouts).await?;
         if !prepared && let Ok(mut review) = self.unresolved.lock() {
             review.compound_requested = false;
@@ -286,12 +282,38 @@ impl Payouts {
             }
             payable.sort_by_key(|item| paid.contains(&item.0));
             let batch = &payable[..payable.len().min(size)];
+            let (scope, _, durable_deferral) = self
+                .wallet
+                .payment_scope(self.network, self.chain_id)
+                .await?;
             let available = self
                 .available_before_payout()
                 .await
                 .context("cannot read the pool wallet")?;
+            let mut admission = read::PayoutAdmission {
+                scope,
+                before: now_millis().saturating_sub(60_000),
+                allow_parked: durable_deferral,
+                available,
+                policy: read::PayoutPolicy {
+                    fee: self.settings.fee.clone(),
+                    maximum_fee: 0,
+                    subtract_fee: subtract,
+                },
+            };
+            let Some(parked) = self
+                .reader
+                .read({
+                    let admission = admission.clone();
+                    move |connection| read::parked_payout_reserve(connection, &admission)
+                })
+                .await?
+            else {
+                return Ok(());
+            };
             let largest = self.wallet.largest_outputs(inputs).await.ok();
-            let coverable = largest.unwrap_or(available).min(available);
+            let budget = available.saturating_sub(parked);
+            let coverable = largest.unwrap_or(budget).min(budget);
             let mut items = fit(
                 batch,
                 coverable.saturating_sub(reserve),
@@ -319,18 +341,36 @@ impl Payouts {
                 Some(fee) => fee,
                 None => return Ok(()),
             };
-            if !subtract {
-                reserve = fee;
-                items = fit(&items, coverable.saturating_sub(fee), self.settings.minimum);
-                if items.is_empty() {
-                    return Ok(());
-                }
-            }
             if self.settings.fee_max.is_some_and(|max| fee > max) {
                 tracing::warn!(
                     "a payout would cost {} TRAI, above --payout-fee-max; trying again next round",
                     format_trai(fee)
                 );
+                return Ok(());
+            }
+            admission.policy.maximum_fee = self.settings.fee_max.unwrap_or(if durable_deferral {
+                fee.max(FEE_RESERVE)
+            } else {
+                fee
+            });
+            reserve = admission.policy.extra_fee();
+            if !subtract {
+                items = fit(
+                    &items,
+                    coverable.saturating_sub(reserve),
+                    self.settings.minimum,
+                );
+                if items.is_empty() {
+                    return Ok(());
+                }
+            }
+            if self
+                .wallet
+                .payment_scope(self.network, self.chain_id)
+                .await?
+                .0
+                != admission.scope
+            {
                 return Ok(());
             }
             let recipients: Vec<(String, u64)> = items
@@ -348,6 +388,7 @@ impl Payouts {
                 .call(|done| Op::PayoutCreate {
                     request_prefix: prefix,
                     items: entries,
+                    admission: Some(admission),
                     at: now_millis(),
                     done,
                 })
@@ -412,6 +453,19 @@ impl Payouts {
             );
             return Sending::Unknown;
         }
+        let policy = match self
+            .reader
+            .read(move |connection| read::payout_policy(connection, id))
+            .await
+        {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(
+                    "payout {id} remains prepared: cannot read its payment policy: {error:#}"
+                );
+                return Sending::Unknown;
+            }
+        };
         let (scope, supports_deferral, supports_durable_deferral) = match self
             .wallet
             .payment_scope(self.network, self.chain_id)
@@ -441,12 +495,23 @@ impl Payouts {
                 return Sending::Unknown;
             }
         };
-        let subtract = self.settings.fee_payer == FeePayer::Miners;
+        let (fee, subtract, maximum_fee) = match policy.as_ref() {
+            Some(policy) => (
+                policy.fee.as_str(),
+                policy.subtract_fee,
+                Some(policy.maximum_fee),
+            ),
+            None => (
+                self.settings.fee.as_str(),
+                self.settings.fee_payer == FeePayer::Miners,
+                self.settings.fee_max,
+            ),
+        };
         match self
             .wallet
             .send_many_bound(
                 recipients,
-                &self.settings.fee,
+                fee,
                 request_id,
                 subtract,
                 &scope,
@@ -456,7 +521,7 @@ impl Payouts {
                 } else {
                     supports_deferral
                 },
-                self.settings.fee_max,
+                maximum_fee,
             )
             .await
         {
@@ -650,6 +715,23 @@ impl Payouts {
             .pending_executable_compounds
             .or(status.pending_compounds)
             .unwrap_or(status.pending_sends);
+        match self.reader.read(read::has_prepared_payouts).await {
+            Ok(true) => {
+                if open == 0
+                    && status.compound_for_payout
+                    && status.compound_open_limit
+                    && let Err(error) = self.compound_for_payout().await
+                {
+                    tracing::debug!("cannot plan payout liquidity: {error:#}");
+                }
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!("cannot check payout priority: {error:#}");
+                return;
+            }
+        }
         let requested = self
             .unresolved
             .lock()
@@ -662,7 +744,11 @@ impl Payouts {
         let max_open = status
             .compound_open_limit
             .then_some(self.settings.compound_open);
-        match self.wallet.compound(&self.settings.fee, max_open).await {
+        match self
+            .wallet
+            .compound(&self.settings.fee, max_open, None)
+            .await
+        {
             Ok(sent) => {
                 if requested
                     && sent > 0
@@ -681,6 +767,49 @@ impl Payouts {
             }
             Err(error) => tracing::debug!("cannot compound: {error}"),
         }
+    }
+
+    async fn compound_for_payout(&self) -> Result<()> {
+        let (scope, _, _) = self
+            .wallet
+            .payment_scope(self.network, self.chain_id)
+            .await?;
+        let requested = self
+            .unresolved
+            .lock()
+            .is_ok_and(|review| review.compound_requested);
+        let Some((amount, stored_fee)) = self
+            .reader
+            .read(move |connection| read::oldest_prepared_amount(connection, &scope, requested))
+            .await?
+        else {
+            return Ok(());
+        };
+        let fee = stored_fee.unwrap_or_else(|| {
+            if self.settings.fee_payer == FeePayer::Miners {
+                0
+            } else {
+                self.settings.fee_max.unwrap_or(FEE_RESERVE)
+            }
+        });
+        let goal = amount
+            .checked_add(fee)
+            .context("payout liquidity total overflows")?;
+        let count = self
+            .wallet
+            .compound(
+                &self.settings.fee,
+                Some(self.settings.compound_open),
+                Some(goal),
+            )
+            .await?;
+        if count > 0 {
+            tracing::info!(
+                "prepared {count} compounds toward {} TRAI of payout liquidity",
+                format_trai(goal)
+            );
+        }
+        Ok(())
     }
 }
 

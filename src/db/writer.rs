@@ -133,6 +133,7 @@ pub enum Op {
     PayoutCreate {
         request_prefix: String,
         items: Vec<(u32, u64)>,
+        admission: Option<super::read::PayoutAdmission>,
         at: u64,
         done: oneshot::Sender<Result<(i64, String), String>>,
     },
@@ -693,10 +694,11 @@ fn apply(
         Op::PayoutCreate {
             request_prefix,
             items,
+            admission,
             at,
             done,
         } => replies.push(
-            match create_payout(transaction, &request_prefix, &items, at) {
+            match create_payout(transaction, &request_prefix, &items, admission.as_ref(), at) {
                 Ok(created) => answer(done, created),
                 Err(error) => {
                     let message = format!("{error:#}");

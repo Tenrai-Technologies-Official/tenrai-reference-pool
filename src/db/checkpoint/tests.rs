@@ -2,6 +2,55 @@ use super::*;
 use crate::db::{self, Op, READERS};
 
 #[test]
+fn schedule_reacts_to_wal_growth_and_writer_reuse() {
+    let mut schedule = Schedule::default();
+    let frame_bytes = 4_120;
+    assert!(!schedule.due(WAL_POLL, WAL_GROWTH_BYTES - 1));
+    assert!(schedule.due(WAL_POLL, WAL_GROWTH_BYTES));
+    schedule.record(WAL_GROWTH_BYTES, frame_bytes, Some((false, 2_100, 1_000)));
+    assert!(schedule.due(WAL_POLL, WAL_GROWTH_BYTES));
+    schedule.record(WAL_GROWTH_BYTES, frame_bytes, Some((false, 2_100, 2_100)));
+    assert!(schedule.due(WAL_POLL, WAL_GROWTH_BYTES));
+    schedule.record(WAL_GROWTH_BYTES, frame_bytes, Some((false, 4, 4)));
+    assert!(!schedule.due(WAL_POLL, WAL_GROWTH_BYTES));
+    assert!(schedule.due(CHECKPOINT_EVERY, WAL_GROWTH_BYTES));
+    assert!(schedule.due(WAL_POLL, 2 * WAL_GROWTH_BYTES));
+    schedule.record(
+        2 * WAL_GROWTH_BYTES,
+        frame_bytes,
+        Some((false, 2_200, 1_000)),
+    );
+    assert!(!schedule.due(WAL_POLL, WAL_GROWTH_BYTES));
+    assert!(schedule.due(CHECKPOINT_EVERY, WAL_GROWTH_BYTES));
+}
+
+#[test]
+fn schedule_backs_off_blocked_stalled_and_failed_checkpoints() {
+    let mut schedule = Schedule::default();
+    let bytes = WAL_GROWTH_BYTES;
+    let frame_bytes = 4_120;
+    schedule.record(bytes, frame_bytes, Some((true, -1, -1)));
+    assert!(!schedule.due(WAL_POLL, 2 * bytes));
+    assert!(schedule.due(WAL_POLL * 2, bytes));
+
+    schedule.record(bytes, frame_bytes, None);
+    assert!(!schedule.due(WAL_POLL * 2, 2 * bytes));
+    assert!(schedule.due(WAL_POLL * 4, bytes));
+
+    for _ in 0..10 {
+        schedule.record(bytes, frame_bytes, Some((false, 2_100, 0)));
+    }
+    assert!(!schedule.due(MAX_BACKOFF - WAL_POLL, 2 * bytes));
+    assert!(schedule.due(MAX_BACKOFF, bytes));
+    schedule.record(bytes, frame_bytes, Some((false, 2_100, 1_000)));
+    assert!(schedule.due(WAL_POLL, bytes));
+    schedule.record(bytes, frame_bytes, Some((false, 2_100, 2_100)));
+    schedule.record(bytes, frame_bytes, Some((false, 2_100, 2_100)));
+    assert!(!schedule.due(WAL_POLL, bytes));
+    assert!(schedule.due(CHECKPOINT_EVERY, bytes));
+}
+
+#[test]
 fn checkpoint_backfills_without_truncating_the_wal() {
     let path = crate::test_support::temp_path("checkpoint-active-reader").with_extension("sqlite");
     let wal = path.with_extension("sqlite-wal");
@@ -52,7 +101,7 @@ fn checkpoint_backfills_without_truncating_the_wal() {
 #[test]
 fn checkpoint_worker_and_connection_are_physically_drained_by_the_last_owner() {
     let connection = Connection::open_in_memory().unwrap();
-    let owner = Owner::start(connection, None).unwrap();
+    let owner = Owner::start(connection, Path::new(":memory:"), None).unwrap();
     let finished = Arc::downgrade(&owner.stop);
     let held = Arc::clone(&owner);
     drop(owner);

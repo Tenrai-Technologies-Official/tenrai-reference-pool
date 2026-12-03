@@ -457,9 +457,16 @@ async fn a_payout_round_only_retries_the_correlated_public_coin_index_error() {
             .unwrap();
 
         assert_eq!(payouts.round().await.is_ok(), sent, "{case}");
-        let mut expected = vec!["balance"; balance_calls];
+        let mut expected = vec!["status"];
+        expected.extend(std::iter::repeat_n("balance", balance_calls));
         if sent {
-            expected.extend(["outputs", "quote_send_many", "status", "send_many"]);
+            expected.extend([
+                "outputs",
+                "quote_send_many",
+                "status",
+                "status",
+                "send_many",
+            ]);
         }
         assert_eq!(
             backend.state.lock().unwrap().wallet_methods,

@@ -107,6 +107,14 @@ CREATE TABLE IF NOT EXISTS payouts (
 CREATE INDEX IF NOT EXISTS payouts_open ON payouts (status) WHERE status < 2;
 CREATE INDEX IF NOT EXISTS payouts_open_id ON payouts (id) WHERE status < 2;
 
+CREATE TABLE IF NOT EXISTS payout_policies (
+  payout_id INTEGER PRIMARY KEY,
+  fee TEXT NOT NULL,
+  maximum_fee INTEGER NOT NULL CHECK (maximum_fee >= 0),
+  subtract_fee INTEGER NOT NULL CHECK (subtract_fee IN (0,1)),
+  FOREIGN KEY (payout_id) REFERENCES payouts(id)
+);
+
 -- Only newly created payouts get an unattempted marker. Older ambiguous rows stay unbound.
 CREATE TABLE IF NOT EXISTS payout_attempts (
   payout_id INTEGER PRIMARY KEY,

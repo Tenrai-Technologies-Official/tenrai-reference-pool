@@ -154,14 +154,26 @@ pub(super) fn create_payout(
     transaction: &Transaction<'_>,
     request_prefix: &str,
     items: &[(u32, u64)],
+    admission: Option<&crate::db::read::PayoutAdmission>,
     at: u64,
 ) -> Result<(i64, String)> {
     let total = items
         .iter()
         .try_fold(0_u64, |sum, (_, amount)| sum.checked_add(*amount))
         .ok_or_else(|| anyhow!("payout total overflows"))?;
+    if let Some(admission) = admission {
+        let Some(reserve) = crate::db::read::parked_payout_reserve(transaction, admission)? else {
+            anyhow::bail!("prepared payouts changed before creating a new payout");
+        };
+        let debit = total
+            .checked_add(admission.policy.extra_fee())
+            .and_then(|sum| sum.checked_add(reserve));
+        if debit.is_none_or(|debit| debit > admission.available) {
+            anyhow::bail!("the wallet cannot cover this payout and the parked reserves");
+        }
+    }
     transaction.execute_batch("SAVEPOINT payout")?;
-    let created = insert_payout(transaction, request_prefix, items, total, at);
+    let created = insert_payout(transaction, request_prefix, items, total, at, admission);
     if created.is_ok() {
         transaction.execute_batch("RELEASE payout")?;
     } else {
@@ -259,6 +271,7 @@ pub(super) fn insert_payout(
     items: &[(u32, u64)],
     total: u64,
     at: u64,
+    admission: Option<&crate::db::read::PayoutAdmission>,
 ) -> Result<(i64, String)> {
     transaction.execute(
         "INSERT INTO payouts (request_id, status, created_at, total, recipients)
@@ -272,7 +285,35 @@ pub(super) fn insert_payout(
     )?;
     let id = transaction.last_insert_rowid();
     let request_id = format!("{request_prefix}{id}");
-    transaction.execute("INSERT INTO payout_attempts(payout_id) VALUES(?1)", [id])?;
+    let scope = admission.map(|admission| &admission.scope);
+    transaction.execute(
+        "INSERT INTO payout_attempts(payout_id,attempted,archive_id,account,chain_id)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![
+            id,
+            scope.is_some(),
+            scope.map(|scope| scope.archive_id.as_str()),
+            scope.map(|scope| scope.account),
+            scope.map(|scope| scope.chain_id.as_str()),
+        ],
+    )?;
+    if let Some(admission) = admission {
+        transaction.execute(
+            "INSERT INTO payout_preflight_deferrals(payout_id) VALUES(?1)",
+            [id],
+        )?;
+        if admission.allow_parked {
+            transaction.execute(
+                "INSERT INTO payout_policies(payout_id,fee,maximum_fee,subtract_fee) VALUES(?1,?2,?3,?4)",
+                params![
+                    id,
+                    admission.policy.fee,
+                    crate::db::money::amount(admission.policy.maximum_fee)?,
+                    admission.policy.subtract_fee,
+                ],
+            )?;
+        }
+    }
     transaction.execute(
         "UPDATE payouts SET request_id = ?2 WHERE id = ?1",
         params![id, request_id],

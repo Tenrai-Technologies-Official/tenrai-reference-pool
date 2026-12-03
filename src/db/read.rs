@@ -228,6 +228,130 @@ pub fn has_prepared_payouts(connection: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+#[derive(Clone)]
+pub struct PayoutAdmission {
+    pub scope: crate::wallet::RequestScope,
+    pub before: u64,
+    pub allow_parked: bool,
+    pub available: u64,
+    pub policy: PayoutPolicy,
+}
+
+#[derive(Clone)]
+pub struct PayoutPolicy {
+    pub fee: String,
+    pub maximum_fee: u64,
+    pub subtract_fee: bool,
+}
+
+impl PayoutPolicy {
+    pub fn extra_fee(&self) -> u64 {
+        if self.subtract_fee {
+            0
+        } else {
+            self.maximum_fee
+        }
+    }
+}
+
+pub fn payout_policy(connection: &Connection, id: i64) -> rusqlite::Result<Option<PayoutPolicy>> {
+    connection
+        .query_row(
+            "SELECT fee,maximum_fee,subtract_fee FROM payout_policies WHERE payout_id=?1",
+            [id],
+            |row| {
+                Ok(PayoutPolicy {
+                    fee: row.get(0)?,
+                    maximum_fee: row.get(1)?,
+                    subtract_fee: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+}
+
+pub fn parked_payout_reserve(
+    connection: &Connection,
+    admission: &PayoutAdmission,
+) -> rusqlite::Result<Option<u64>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT p.total, p.created_at, a.attempted, a.archive_id, a.account, a.chain_id,
+                d.payout_id IS NOT NULL, f.maximum_fee, f.subtract_fee
+         FROM payouts p INDEXED BY payouts_open
+         LEFT JOIN payout_attempts a ON a.payout_id=p.id
+         LEFT JOIN payout_preflight_deferrals d ON d.payout_id=p.id
+         LEFT JOIN payout_policies f ON f.payout_id=p.id
+         WHERE p.status < 2 AND p.status = ?1
+         LIMIT ?2",
+    )?;
+    let mut rows = statement.query(params![
+        PayoutStatus::Prepared.code(),
+        MAX_OPEN_PAYOUT_CHECKS as i64,
+    ])?;
+    let mut reserve = 0_u64;
+    let mut parked = 0;
+    while let Some(row) = rows.next()? {
+        if !admission.allow_parked
+            || row.get::<_, u64>(1)? > admission.before
+            || row.get::<_, Option<bool>>(2)? != Some(true)
+            || row.get::<_, Option<String>>(3)?.as_deref()
+                != Some(admission.scope.archive_id.as_str())
+            || row.get::<_, Option<u32>>(4)? != Some(admission.scope.account)
+            || row.get::<_, Option<String>>(5)?.as_deref()
+                != Some(admission.scope.chain_id.as_str())
+            || row.get::<_, bool>(6)?
+        {
+            return Ok(None);
+        }
+        parked += 1;
+        if parked == MAX_OPEN_PAYOUT_CHECKS {
+            return Ok(None);
+        }
+        let (Some(maximum_fee), Some(subtract_fee)) = (
+            row.get::<_, Option<u64>>(7)?,
+            row.get::<_, Option<bool>>(8)?,
+        ) else {
+            return Ok(None);
+        };
+        let fee = if subtract_fee { 0 } else { maximum_fee };
+        let amount = row.get::<_, u64>(0)?;
+        let Some(total) = reserve
+            .checked_add(amount)
+            .and_then(|sum| sum.checked_add(fee))
+        else {
+            return Ok(None);
+        };
+        reserve = total;
+    }
+    Ok(Some(reserve))
+}
+
+pub fn oldest_prepared_amount(
+    connection: &Connection,
+    scope: &crate::wallet::RequestScope,
+    requested: bool,
+) -> rusqlite::Result<Option<(u64, Option<u64>)>> {
+    connection
+        .query_row(
+            "SELECT p.total, CASE WHEN f.subtract_fee=1 THEN 0 ELSE f.maximum_fee END
+         FROM payouts p JOIN payout_attempts a ON a.payout_id=p.id
+         LEFT JOIN payout_policies f ON f.payout_id=p.id
+         WHERE p.id=(SELECT id FROM payouts INDEXED BY payouts_open_id
+                     WHERE status < 2 AND status=?1 ORDER BY id LIMIT 1)
+           AND a.attempted=1 AND a.archive_id=?2 AND a.account=?3 AND a.chain_id=?4
+           AND (?5 OR NOT EXISTS (SELECT 1 FROM payout_preflight_deferrals WHERE payout_id=p.id))",
+            params![
+                PayoutStatus::Prepared.code(),
+                scope.archive_id,
+                scope.account,
+                scope.chain_id,
+                requested
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+}
+
 pub fn open_payout_page(
     connection: &Connection,
     after: i64,

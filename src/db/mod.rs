@@ -27,7 +27,8 @@ pub(crate) struct ProcessLease {
 }
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const PREVIOUS_SCHEMA_VERSION: i64 = 4;
 const READERS: usize = 4;
 /// Checkpoint on a separate connection to keep writes moving.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
@@ -124,7 +125,7 @@ pub fn open(path: &Path) -> Result<(Writer, Reader, std::thread::JoinHandle<()>)
     let mut connection = connect(path, false)?;
     migrate(&mut connection)?;
     let ids = BlockIds::load(&connection)?;
-    let checkpoints = checkpoint::Owner::start(connect(path, false)?, Some(process_owner))?;
+    let checkpoints = checkpoint::Owner::start(connect(path, false)?, path, Some(process_owner))?;
     let reader = Reader::new(path, ids.clone(), Arc::clone(&checkpoints))?;
     let (writer, thread) = Writer::start(connection, ids, checkpoints)?;
     Ok((writer, reader, thread))
@@ -158,7 +159,7 @@ pub fn connect(path: &Path, read_only: bool) -> Result<Connection> {
 
 fn migrate(connection: &mut Connection) -> Result<()> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 0 && version != SCHEMA_VERSION {
+    if !matches!(version, 0 | PREVIOUS_SCHEMA_VERSION | SCHEMA_VERSION) {
         bail!(
             "the database has schema version {version}; this pool reads version {SCHEMA_VERSION}"
         );

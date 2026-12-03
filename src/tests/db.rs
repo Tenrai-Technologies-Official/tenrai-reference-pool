@@ -149,6 +149,7 @@ async fn payouts_move_balances_and_failed_ones_give_them_back() {
                 .call(|done| Op::PayoutCreate {
                     request_prefix: "pool-test-".into(),
                     items: vec![(1, amount)],
+                    admission: None,
                     at: 1,
                     done,
                 })
@@ -230,6 +231,7 @@ async fn a_restart_reads_open_blocks_shares_and_payouts_back() {
         .call(|done| Op::PayoutCreate {
             request_prefix: "p-".into(),
             items: vec![],
+            admission: None,
             at: 1,
             done,
         })

@@ -10,6 +10,7 @@ struct Daemon {
     supports_deferral: bool,
     supports_durable_deferral: bool,
     supports_compound_limit: bool,
+    supports_payout_compound: bool,
     preflight: Option<Preflight>,
     pending_sends: u64,
     compounds_open: Option<u64>,
@@ -47,6 +48,7 @@ async fn serving_archive(
         supports_deferral: false,
         supports_durable_deferral: false,
         supports_compound_limit: false,
+        supports_payout_compound: false,
         preflight: None,
         pending_sends: 0,
         compounds_open: Some(0),
@@ -83,9 +85,18 @@ async fn serving_archive(
                         if daemon.supports_compound_limit {
                             status["compound_open_limit"] = json!(true);
                         }
+                        if daemon.supports_payout_compound {
+                            status["compound_for_payout"] = json!(true);
+                        }
                         Some(Ok(status))
                     }
-                    "compound" => Some(Ok(json!({"transactions":[{}]}))),
+                    "outputs" => Some(Ok(json!({"snapshot_complete":true,"outputs":[]}))),
+                    "compound" => {
+                        if request["params"]["payout_amount"].is_string() {
+                            daemon.executable_compounds_open = Some(1);
+                        }
+                        Some(Ok(json!({"transactions":[{}]})))
+                    }
                     "send_many" => {
                         let parameters = &request["params"];
                         assert_eq!(parameters["dry_run"], false);
@@ -222,6 +233,116 @@ fn effects(journal: &Path) -> i64 {
 }
 
 #[tokio::test]
+async fn a_parked_payout_reserves_its_balance_but_admits_an_independent_payment() {
+    let path = test_support::temp_path("pool-independent-payout").with_extension("sqlite");
+    let journal = test_support::temp_path("daemon-independent-payout").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    daemon.lock().unwrap().supports_durable_deferral = true;
+    let (payouts, thread) = service(&path, base, true).await;
+    let old = payouts
+        .reader
+        .read(read::open_payouts)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let old_items = vec![(test_support::address(2), RESERVED)];
+    assert_eq!(
+        payouts
+            .send(old.id, &old.request_id, &old_items, &[1])
+            .await,
+        Sending::Unknown
+    );
+    assert_eq!(effects(&journal), 1);
+    assert_reserved(&payouts, old.id, &old.request_id).await;
+    payouts.writer.send(Op::Miner {
+        id: 2,
+        address: test_support::address(3),
+        at: 1,
+    });
+    payouts.writer.flush().await;
+    let connection = db::connect(&path, false).unwrap();
+    connection
+        .execute(
+            "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(2,100,0,0,100)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(read::payable(&connection, ANY, 10).unwrap().len(), 1);
+    drop(connection);
+
+    let (scope, _, _) = payouts
+        .wallet
+        .payment_scope(payouts.network, payouts.chain_id)
+        .await
+        .unwrap();
+    let mut admission = read::PayoutAdmission {
+        scope,
+        before: 1,
+        allow_parked: true,
+        available: RESERVED + 11 + 100 + 10,
+        policy: read::PayoutPolicy {
+            fee: "minimum".into(),
+            maximum_fee: 10,
+            subtract_fee: false,
+        },
+    };
+    let create = |admission: read::PayoutAdmission| {
+        let writer = payouts.writer.clone();
+        async move {
+            writer
+                .call(|done| Op::PayoutCreate {
+                    request_prefix: "public-test-independent-".into(),
+                    items: vec![(2, 100)],
+                    admission: Some(admission),
+                    at: 2,
+                    done,
+                })
+                .await
+        }
+    };
+    assert!(create(admission.clone()).await.is_err());
+    let connection = db::connect(&path, false).unwrap();
+    connection.execute(
+        "INSERT INTO payout_policies(payout_id,fee,maximum_fee,subtract_fee) VALUES(?1,'minimum',11,0)",
+        [old.id],
+    ).unwrap();
+    drop(connection);
+    admission.available -= 1;
+    assert!(create(admission.clone()).await.is_err());
+    admission.available += 1;
+    let mut foreign_scope = admission.clone();
+    foreign_scope.scope.archive_id = "12".repeat(32);
+    assert!(create(foreign_scope).await.is_err());
+    let mut legacy_daemon = admission.clone();
+    legacy_daemon.allow_parked = false;
+    assert!(create(legacy_daemon).await.is_err());
+    let (id, request_id) = create(admission.clone()).await.unwrap();
+    assert!(create(admission).await.is_err());
+
+    let items = vec![(test_support::address(3), 100)];
+    assert_eq!(
+        payouts.send(id, &request_id, &items, &[2]).await,
+        Sending::Sent
+    );
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows[0].request_id, old.request_id);
+    assert_eq!(rows[0].status, PayoutStatus::Prepared);
+    assert_eq!(rows[0].items, old.items);
+    assert_eq!(rows[1].request_id, request_id);
+    assert_eq!(rows[1].status, PayoutStatus::Sent);
+    let outgoing = sends(&daemon);
+    assert_eq!(outgoing.len(), 2);
+    assert_eq!(outgoing[1]["request_id"], request_id);
+    assert_eq!(outgoing[1]["recovery_only"], false);
+    assert_eq!(outgoing[1]["max_fee"], "0.00000010");
+    assert_eq!(effects(&journal), 2);
+    drop(payouts);
+    thread.join().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn lost_preflight_reply_can_recover_the_same_reserved_payout_after_reopen() {
     let path = test_support::temp_path("pool-lost-deferral").with_extension("sqlite");
     let journal = test_support::temp_path("daemon-lost-deferral").with_extension("sqlite");
@@ -293,9 +414,7 @@ async fn compound_throttle_counts_executable_transactions_with_legacy_fallback()
     let path = test_support::temp_path("pool-compound-limit").with_extension("sqlite");
     let journal = test_support::temp_path("daemon-compound-limit").with_extension("sqlite");
     let (base, daemon, server) = serving_archive(&path, &journal).await;
-    let (payouts, writer) = service(&path, base, true).await;
-    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
-    let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+    let (payouts, writer) = service(&path, base, false).await;
 
     for (sends, compounds, executable, supports_limit, starts_wave) in [
         (2, Some(2), Some(1), true, false),
@@ -335,7 +454,6 @@ async fn compound_throttle_counts_executable_transactions_with_legacy_fallback()
         }
     }
 
-    assert_reserved(&payouts, id, &request_id).await;
     assert_eq!(effects(&journal), 0);
     drop(payouts);
     writer.join().unwrap();
@@ -349,6 +467,8 @@ async fn assert_safe_deferral_retry(reason: &'static str) {
     {
         let mut state = daemon.lock().unwrap();
         state.supports_deferral = true;
+        state.supports_compound_limit = true;
+        state.supports_payout_compound = true;
         state.preflight = Some(Preflight::Valid(reason));
         state.pending_sends = 1;
         state.compounds_open = Some(1);
@@ -384,6 +504,19 @@ async fn assert_safe_deferral_retry(reason: &'static str) {
         .filter(|call| call["method"] == "compound")
         .count();
     assert_eq!(compounds, usize::from(reason == "compound_needed"));
+    if reason == "compound_needed" {
+        let state = daemon.lock().unwrap();
+        let call = state
+            .calls
+            .iter()
+            .find(|call| call["method"] == "compound")
+            .unwrap();
+        assert_eq!(
+            call["params"]["payout_amount"],
+            format_trai(RESERVED + FEE_RESERVE)
+        );
+        assert_eq!(call["params"]["max_open_transactions"], 1);
+    }
     drop(payouts);
     writer.join().unwrap();
 
@@ -619,6 +752,7 @@ async fn six_recipient_payout_recovers_the_exact_first_send_after_reopen() {
         .call(|done| Op::PayoutCreate {
             request_prefix: payouts.request_prefix.clone(),
             items: entries,
+            admission: None,
             at: 1,
             done,
         })

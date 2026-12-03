@@ -193,7 +193,60 @@ fn failed_current_validation_rolls_back_schema_changes_and_preserves_prepared_mo
 }
 
 #[test]
-fn only_empty_genesis_or_current_format_can_open_and_other_versions_are_untouched() {
+fn previous_schema_migrates_without_changing_a_reserved_payout() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    crate::db::migrate(&mut connection).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE payout_policies;
+         INSERT INTO miners(id,address,first_seen) VALUES(1,'reserved-address',1);
+         INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(1,0,500,0,500);
+         INSERT INTO payouts(id,request_id,status,created_at,total,recipients)
+           VALUES(1,'original-request',0,1,500,1);
+         INSERT INTO payout_items(payout_id,miner_id,amount) VALUES(1,1,500);
+         INSERT INTO payout_attempts(payout_id,attempted,archive_id,account,chain_id)
+           VALUES(1,1,replace(hex(zeroblob(32)), '0', 'a'),0,replace(hex(zeroblob(48)), '0', 'b'));",
+        )
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", crate::db::PREVIOUS_SCHEMA_VERSION)
+        .unwrap();
+
+    crate::db::migrate(&mut connection).unwrap();
+    let version = connection
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(version, crate::db::SCHEMA_VERSION);
+    assert_ne!(version, crate::db::PREVIOUS_SCHEMA_VERSION);
+    let rows = crate::db::read::open_payouts(&connection).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_id, "original-request");
+    assert_eq!(rows[0].items, [(1, "reserved-address".into(), 500)]);
+    let binding: (bool, String, u32, String) = connection
+        .query_row(
+            "SELECT attempted,archive_id,account,chain_id FROM payout_attempts WHERE payout_id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(binding, (true, "aa".repeat(32), 0, "bb".repeat(48)));
+    let balance: (u64, u64, u128) = connection
+        .query_row(
+            "SELECT unpaid,pending,paid FROM balances WHERE miner_id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, counter(row, 2)?)),
+        )
+        .unwrap();
+    assert_eq!(balance, (0, 500, 0));
+    assert!(
+        crate::db::read::payout_policy(&connection, 1)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn unsupported_schema_versions_leave_the_database_untouched() {
     for version in [1, 2, 3, crate::db::SCHEMA_VERSION + 1] {
         let mut connection = Connection::open_in_memory().unwrap();
         connection

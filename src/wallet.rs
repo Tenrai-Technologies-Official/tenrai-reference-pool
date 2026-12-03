@@ -102,6 +102,8 @@ pub struct Status {
     pub pending_executable_compounds: Option<u64>,
     #[serde(default)]
     pub compound_open_limit: bool,
+    #[serde(default)]
+    pub compound_for_payout: bool,
 }
 
 /// Daemon archive, account and chain binding from fresh status.
@@ -497,12 +499,20 @@ impl Wallet {
         })
     }
 
-    /// Compound address outputs and return the number of transactions sent.
-    pub async fn compound(&self, fee: &str, max_open: Option<u64>) -> Result<usize, WalletError> {
-        let parameters = match max_open {
-            Some(limit) => json!({"fee": fee, "max_open_transactions": limit}),
-            None => json!({"fee": fee}),
-        };
+    /// Merges the outputs of each wallet address into one; returns the transactions sent.
+    pub async fn compound(
+        &self,
+        fee: &str,
+        max_open: Option<u64>,
+        payout_amount: Option<u64>,
+    ) -> Result<usize, WalletError> {
+        let mut parameters = json!({"fee": fee});
+        if let Some(limit) = max_open {
+            parameters["max_open_transactions"] = json!(limit);
+        }
+        if let Some(amount) = payout_amount {
+            parameters["payout_amount"] = json!(crate::config::format_trai(amount));
+        }
         let document = self.call("compound", parameters).await?;
         Ok(document
             .get("transactions")
