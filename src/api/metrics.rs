@@ -274,6 +274,7 @@ pub async fn serve(State(api): State<Api>) -> Response {
         "Writes dropped because the database fell behind",
         Writer::dropped() as f64,
     );
+    hub.writer.write_commit_metrics(&mut out);
     counter(
         &mut out,
         "tenrai_pool_connections_refused_total",

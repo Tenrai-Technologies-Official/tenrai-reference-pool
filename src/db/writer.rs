@@ -213,6 +213,7 @@ pub struct Writer {
     pending: std::sync::Arc<super::accepted::pending::PendingWork>,
     telemetry: telemetry::Budget,
     block_trimming: Arc<Mutex<()>>,
+    commit_timings: Arc<commit_timing::CommitTimings>,
     _checkpoint: std::sync::Arc<super::checkpoint::Owner>,
 }
 
@@ -231,11 +232,13 @@ impl Writer {
     ) -> Result<(Self, std::thread::JoinHandle<()>)> {
         let (sender, receiver) = mpsc::channel(QUEUE);
         let worker_checkpoint = std::sync::Arc::clone(&checkpoint);
+        let commit_timings = Arc::new(commit_timing::CommitTimings::default());
+        let worker_timings = Arc::clone(&commit_timings);
         let thread = std::thread::Builder::new()
             .name("pool-db".into())
             .spawn(move || {
                 let _checkpoint = worker_checkpoint;
-                run(connection, receiver, &ids);
+                run(connection, receiver, &ids, &worker_timings);
             })?;
         Ok((
             Self {
@@ -249,6 +252,7 @@ impl Writer {
                 pending: std::sync::Arc::new(super::accepted::pending::PendingWork::default()),
                 telemetry: telemetry::Budget::default(),
                 block_trimming: Arc::default(),
+                commit_timings,
                 _checkpoint: checkpoint,
             },
             thread,
@@ -348,9 +352,18 @@ impl Writer {
     pub fn dropped() -> u64 {
         DROPPED.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn write_commit_metrics(&self, out: &mut String) {
+        self.commit_timings.write_metrics(out);
+    }
 }
 
-fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, ids: &BlockIds) {
+fn run(
+    mut connection: Connection,
+    mut receiver: mpsc::Receiver<Op>,
+    ids: &BlockIds,
+    timings: &commit_timing::CommitTimings,
+) {
     let waker = Waker::from(Arc::new(WriterWake(thread::current())));
     let mut context = Context::from_waker(&waker);
     while let Some(first) = receiver.blocking_recv() {
@@ -384,7 +397,7 @@ fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, ids: &Block
             receiver.close();
         }
         let gather = started.elapsed();
-        commit_with_gather(&mut connection, batch, ids, gather);
+        commit_with_gather(&mut connection, batch, ids, gather, timings);
         if stopping {
             return;
         }
@@ -429,7 +442,7 @@ struct BlockRows {
 
 #[cfg(test)]
 fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
-    commit_with_gather(connection, batch, ids, Duration::ZERO);
+    commit_with_gather(connection, batch, ids, Duration::ZERO, &Default::default());
 }
 
 fn commit_with_gather(
@@ -437,6 +450,7 @@ fn commit_with_gather(
     batch: Vec<Op>,
     ids: &BlockIds,
     gather: Duration,
+    timings: &commit_timing::CommitTimings,
 ) {
     let started = Instant::now();
     let count = batch.len();
@@ -524,6 +538,7 @@ fn commit_with_gather(
         reply(failed.clone());
     }
     let elapsed = started.elapsed();
+    timings.observe(gather, lock_time, apply_time, sync_time, result.is_ok());
     if elapsed > SLOW_COMMIT {
         tracing::warn!(
             gather_ms = gather.as_secs_f64() * 1000.0,
@@ -858,6 +873,8 @@ mod accounting;
 use accounting::*;
 
 mod accepted;
+
+mod commit_timing;
 
 mod retention;
 
