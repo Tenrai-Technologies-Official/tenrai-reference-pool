@@ -663,6 +663,156 @@ async fn native_standby_batch_commits_ordered_proofs_before_acknowledging() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_receives_verified_new_cut_work_during_an_old_commit() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    until("the event stream", async || {
+        (rig.node.subscriptions() > 0).then_some(())
+    })
+    .await;
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+    let previous = client.job.clone().unwrap();
+    let previous_height = previous["registration_height"].as_u64().unwrap();
+    let (old_nonce, old_block) = client.block_proof(&previous, 0);
+    let old_proof = json!(["rig", previous["job_id"], hex::encode(old_nonce)]);
+    let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
+    let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
+
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let old_id = client.send("mining.submit", old_proof.clone()).await;
+    until("the old acceptance in flight", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        text.lines()
+            .any(|line| line == "tenrai_pool_acceptances_in_flight 1")
+            .then_some(())
+    })
+    .await;
+    let offered = client.read().await;
+    assert_eq!(offered["method"], "mining.standby");
+    assert_eq!(offered["params"]["replaces"], previous["job_id"]);
+    let transaction_templates = rig.node.chain.lock().unwrap().transaction_templates;
+
+    rig.node.cut(&[]);
+    let head_row = format!("tenrai_pool_node_height {previous_height}");
+    until("the verified new cut", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        text.lines().any(|line| line == head_row).then_some(())
+    })
+    .await;
+    let verified = Instant::now();
+    let observe = Duration::from_millis(450);
+    let early = tokio::time::timeout(observe, async {
+        loop {
+            let notice = client.read().await;
+            assert_ne!(
+                notice["id"], old_id,
+                "the old receipt must await the commit"
+            );
+            if notice["method"] == "mining.notify"
+                && notice["params"]["registration_height"] == previous_height + 1
+            {
+                break notice["params"].clone();
+            }
+        }
+    })
+    .await
+    .ok();
+    let before_commit = early.as_ref().map(|_| verified.elapsed());
+    assert!(!rig.node.candidates().contains(&old_block));
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let count = |connection: &rusqlite::Connection| -> u64 {
+        connection
+            .query_row("SELECT COUNT(*) FROM shares", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&read), 0);
+    let new_proof = |client: &Client, job: &Value| {
+        let (nonce, block) = client.block_proof(job, 0);
+        (json!(["rig", job["job_id"], hex::encode(nonce)]), block)
+    };
+    let mut second = if let Some(job) = &early {
+        let (proof, block) = new_proof(&client, job);
+        let id = client.send("mining.submit", proof.clone()).await;
+        tokio::time::sleep(HINT_SPACING).await;
+        rig.node.cut(&[]);
+        let head_row = format!("tenrai_pool_node_height {}", previous_height + 1);
+        until(
+            "the second verified cut during the same commit",
+            async || {
+                let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+                text.lines().any(|line| line == head_row).then_some(())
+            },
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.read())
+                .await
+                .is_err(),
+            "one replacement per unresolved receipt"
+        );
+        Some((proof, block, id))
+    } else {
+        None
+    };
+    assert_eq!(
+        rig.node.chain.lock().unwrap().transaction_templates,
+        transaction_templates
+    );
+    assert_eq!(count(&read), 0);
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    let mut first_ack = false;
+    let mut second_ack = false;
+    while !first_ack || !second_ack {
+        let frame = client.read().await;
+        if frame["id"] == old_id {
+            assert_eq!(frame["result"], true);
+            first_ack = true;
+        }
+        if second.as_ref().is_some_and(|(_, _, id)| frame["id"] == *id) {
+            assert!(first_ack);
+            assert_eq!(frame["result"], true);
+            second_ack = true;
+        }
+        if second.is_none()
+            && frame["method"] == "mining.notify"
+            && frame["params"]["registration_height"] == previous_height + 1
+        {
+            let (proof, block) = new_proof(&client, &frame["params"]);
+            let id = client.send("mining.submit", proof.clone()).await;
+            second = Some((proof, block, id));
+        }
+    }
+    let (proof, new_block, _) = second.unwrap();
+    assert_ne!(old_block, new_block);
+    assert_eq!(
+        client.call("mining.submit", old_proof).await["result"],
+        true
+    );
+    assert_eq!(client.call("mining.submit", proof).await["result"], true);
+    assert_eq!(count(&read), 2);
+    until("both durable blocks delivered", async || {
+        let candidates = rig.node.candidates();
+        (candidates.contains(&old_block) && candidates.contains(&new_block)).then_some(())
+    })
+    .await;
+    drop(read);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+
+    eprintln!(
+        "verified new Cut job before old commit: {before_commit:?}; observed for {observe:?}"
+    );
+    assert!(before_commit.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_batch_delivers_standby_during_commit() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

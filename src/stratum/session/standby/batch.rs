@@ -190,6 +190,7 @@ where
     ) -> Result<()> {
         let first = &checked[0].accepted;
         let first_job = first.job.id;
+        let updates = self.filler_while_recording(&first.job, first.block, retargeted);
         let first_nonce = first.header[248..280]
             .try_into()
             .expect("fixed work header");
@@ -211,7 +212,7 @@ where
             }
             Ok(receipts)
         };
-        let receipts = match self.record_with_standby(recorded).await? {
+        let receipts = match self.record_with_standby(recorded, updates).await? {
             Ok(receipts) => receipts,
             Err(AcceptanceError::Busy) => {
                 self.jobs.release(first_job, first_nonce);

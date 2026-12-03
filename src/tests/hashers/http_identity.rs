@@ -53,7 +53,7 @@ fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
         outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
         sync_progress: None,
         retry_at: None,
-        filler: Filler::default(),
+        filler: watch::channel(None).0,
         filler_due: true,
         optional_leases: OptionalLeases::default(),
         active_leases_since_empty: 0,
@@ -379,7 +379,7 @@ async fn a_pending_empty_refill_allows_active_work_and_discards_an_old_height() 
     hashers.ensure(0).await.unwrap();
     let source = source(node, Arc::clone(&hashers), 5);
     let heights = source.heights.clone();
-    let filler = Arc::clone(&source.filler);
+    let filler = source.filler.clone();
     let (requests, receiver) = mpsc::channel(4);
     let actor = tokio::spawn(source.run(receiver, 50));
     assert_eq!(
@@ -409,12 +409,12 @@ async fn a_pending_empty_refill_allows_active_work_and_discards_an_old_height() 
             .unwrap(),
         Some(6)
     );
-    let stale_published = filler.lock().unwrap().is_some();
+    let stale_published = filler.borrow().is_some();
     heights.send(6).unwrap();
     release_next.send(()).unwrap();
     let new_filler = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Some(current) = filler.lock().unwrap().as_ref() {
+            if let Some(current) = filler.borrow().as_ref() {
                 return current.template.height();
             }
             tokio::time::sleep(Duration::from_millis(1)).await;

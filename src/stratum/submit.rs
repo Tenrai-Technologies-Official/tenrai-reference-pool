@@ -74,11 +74,13 @@ where
                     && !refill
                     && delivered.is_none()
                     && self.request_replacement(template.id);
+                let updates =
+                    self.filler_while_recording(&accepted.job, accepted.block, retargeted);
                 let request = self.accepted_work(&accepted, &key);
                 let hub = self.hub;
                 let recorded = hub.record_share(request, accepted.pending);
-                let receipt = if refill {
-                    self.record_with_standby(recorded).await?
+                let receipt = if refill || updates.is_some() {
+                    self.record_with_standby(recorded, updates).await?
                 } else {
                     recorded.await
                 };

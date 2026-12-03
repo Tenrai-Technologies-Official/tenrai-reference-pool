@@ -123,16 +123,14 @@ pub struct WorkSource {
     control: Arc<SourceControl>,
 }
 
-type Filler = Arc<Mutex<Option<Arc<Work>>>>;
+type Filler = watch::Sender<Option<Arc<Work>>>;
+pub(crate) type FillerUpdates = watch::Receiver<Option<Arc<Work>>>;
 
 impl WorkSource {
     /// Stop intake and drain work sources and dataset builds before releasing the database.
     pub async fn close(&self) -> Result<()> {
         self.control.close().await?;
-        self.filler
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        self.filler.send_replace(None);
         Ok(())
     }
     pub fn start(
@@ -145,7 +143,7 @@ impl WorkSource {
         stats: Arc<Stats>,
     ) -> Self {
         let (requests, receiver) = mpsc::channel(REQUEST_QUEUE);
-        let filler = Filler::default();
+        let (filler, _) = watch::channel(None);
         let source = Source {
             node,
             payout,
@@ -158,7 +156,7 @@ impl WorkSource {
             outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
             sync_progress: None,
             retry_at: None,
-            filler: Arc::clone(&filler),
+            filler: filler.clone(),
             filler_due: true,
             optional_leases: OptionalLeases::default(),
             active_leases_since_empty: 0,
@@ -176,7 +174,13 @@ impl WorkSource {
         if self.control.closed() {
             return None;
         }
-        self.filler.lock().ok()?.clone()
+        self.filler.borrow().clone()
+    }
+
+    pub(crate) fn filler_updates(&self) -> FillerUpdates {
+        let mut updates = self.filler.subscribe();
+        updates.mark_changed();
+        updates
     }
 
     /// Return `None` at the queue limit. A spent empty template requires different work.
@@ -577,14 +581,18 @@ impl Source {
                     && work.template.height() == *self.heights.borrow()
                     && work.fetched.elapsed() < TEMPLATE_LEASE =>
             {
-                if let Ok(mut filler) = self.filler.lock()
-                    && filler
+                let height = work.template.height();
+                let published = self.filler.send_if_modified(|filler| {
+                    if filler
                         .as_ref()
-                        .is_none_or(|current| current.fetched <= work.fetched)
-                {
-                    let height = work.template.height();
+                        .is_some_and(|current| current.fetched > work.fetched)
+                    {
+                        return false;
+                    }
                     *filler = Some(work);
-                    drop(filler);
+                    true
+                });
+                if published {
                     self.hashers.advance(height);
                 }
             }
@@ -598,9 +606,7 @@ impl Source {
             return;
         }
         self.filler_due = false;
-        if let Ok(mut filler) = self.filler.lock() {
-            *filler = Some(Arc::clone(work));
-        }
+        self.filler.send_replace(Some(Arc::clone(work)));
     }
 
     async fn fetch(&self, max_transactions: usize) -> Result<Arc<Work>> {

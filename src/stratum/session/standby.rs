@@ -3,10 +3,10 @@ use super::{
     ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work, next_work,
     target_for,
 };
-use crate::db::accepted::AcceptanceError;
+use crate::{db::accepted::AcceptanceError, work::FillerUpdates};
 use std::{
     collections::{BTreeSet, VecDeque},
-    future::Future,
+    future::{Future, pending},
     sync::Arc,
 };
 
@@ -169,25 +169,74 @@ where
         (self.standby.pending.is_some(), armed_for_block)
     }
 
+    pub(in crate::stratum) fn filler_while_recording(
+        &self,
+        job: &Job,
+        block: bool,
+        retargeted: bool,
+    ) -> Option<FillerUpdates> {
+        (block
+            && !retargeted
+            && self.standby.batches()
+            && self.current_job == Some(job.id)
+            && self.pending_work.is_none()
+            && job.work.template.transactions == 0)
+            .then(|| self.hub.work.filler_updates())
+    }
+
     pub(in crate::stratum) async fn record_with_standby<T>(
         &mut self,
         recorded: impl Future<Output = Result<T, AcceptanceError>>,
+        mut updates: Option<FillerUpdates>,
     ) -> Result<Result<T, AcceptanceError>> {
         tokio::pin!(recorded);
-        while self.standby.pending.is_some() {
-            tokio::select! {
+        let mut switched = false;
+        let receipt = loop {
+            let sent = tokio::select! {
                 biased;
-                receipt = &mut recorded => return Ok(receipt),
-                work = next_work(&mut self.standby.pending) => {
-                    if let Err(error) = self.assign_standby(work).await {
-                        // Resolve the writer's physical outcome even if the socket closes.
-                        let _ = recorded.await;
-                        return Err(error);
-                    }
+                receipt = &mut recorded => break receipt,
+                work = next_work(&mut self.standby.pending), if self.standby.pending.is_some() => {
+                    self.assign_standby(work).await
                 }
+                changed = filler_changed(&mut updates), if updates.is_some() => {
+                    if !changed {
+                        updates = None;
+                        continue;
+                    }
+                    let Some(filler) = self.next_cut_filler() else {
+                        continue;
+                    };
+                    updates = None;
+                    switched = true;
+                    let sent = self.issue(&filler).await;
+                    self.work_since = filler.fetched;
+                    self.work = Some(filler);
+                    sent
+                }
+            };
+            if let Err(error) = sent {
+                // Resolve the writer's physical outcome even if the socket closes.
+                let _ = recorded.await;
+                return Err(error);
             }
+        };
+        if switched && receipt.is_ok() {
+            self.request_standby();
         }
-        Ok(recorded.await)
+        Ok(receipt)
+    }
+
+    fn next_cut_filler(&self) -> Option<Arc<Work>> {
+        let active = self.work.as_ref()?;
+        let filler = self.hub.work.filler()?;
+        (filler.template.transactions == 0
+            && filler.template.registration_height > active.template.registration_height
+            && filler.template.registration_height == self.hub.registration_height()
+            && filler.fetched.elapsed() < TEMPLATE_LEASE
+            && filler.template.id != active.template.id
+            && self.spent_empty != Some(filler.template.id)
+            && !self.standby.issued.contains(&filler.template.id))
+        .then_some(filler)
     }
 
     pub(super) async fn assign_standby(&mut self, work: Result<Arc<Work>, String>) -> Result<()> {
@@ -322,6 +371,13 @@ where
             self.reissue().await?;
         }
         Ok(())
+    }
+}
+
+async fn filler_changed(updates: &mut Option<FillerUpdates>) -> bool {
+    match updates {
+        Some(updates) => updates.changed().await.is_ok(),
+        None => pending().await,
     }
 }
 
