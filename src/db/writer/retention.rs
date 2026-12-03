@@ -102,19 +102,27 @@ pub(super) fn prune(
 
 fn prune_shares(transaction: &Transaction<'_>, before: u64) -> Result<bool> {
     let cutoff = int(before.into());
-    let eligible: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM shares WHERE time<?1)",
-        [cutoff],
-        |row| row.get(0),
-    )?;
-    if !eligible {
-        return Ok(false);
-    }
-
-    let mut statement = transaction.prepare_cached(
-        "DELETE FROM shares WHERE id IN (SELECT id FROM shares WHERE time<?1 ORDER BY id LIMIT ?2)
-         RETURNING time",
-    )?;
+    let eligible: usize = transaction
+        .prepare_cached(
+            "SELECT count(*) FROM (
+                SELECT id FROM shares INDEXED BY shares_time WHERE time<?1 LIMIT ?2
+             )",
+        )?
+        .query_row(params![cutoff, HISTORY_ROWS as i64 + 1], |row| row.get(0))?;
+    let sql = match eligible {
+        0 => return Ok(false),
+        1..=HISTORY_ROWS => {
+            "DELETE FROM shares WHERE id IN (
+                SELECT id FROM shares INDEXED BY shares_time WHERE time<?1 LIMIT ?2
+             ) RETURNING time"
+        }
+        _ => {
+            "DELETE FROM shares WHERE id IN (
+                SELECT id FROM shares WHERE time<?1 ORDER BY id LIMIT ?2
+             ) RETURNING time"
+        }
+    };
+    let mut statement = transaction.prepare_cached(sql)?;
     let mut retired = None;
     let mut count = 0;
     for time in statement.query_map(params![cutoff, HISTORY_ROWS as i64], |row| {
@@ -188,6 +196,36 @@ mod tests {
         assert!(!prune(&transaction, 1_000, 0, 0, 0, 1_000, 10).unwrap());
         transaction.commit().unwrap();
         assert_eq!(remaining(&connection), (None, 1));
+    }
+
+    #[test]
+    fn sparse_share_retirement_keeps_newer_rows_and_monotone_horizon() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::db::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO shares VALUES
+                 (1, 200, 1, 1, 42), (2, 60, 1, 1, 42),
+                 (3, 80, 1, 1, 42), (4, 201, 1, 1, 42);",
+            )
+            .unwrap();
+        crate::db::put_setting(&connection, "shares_pruned_through", "90").unwrap();
+
+        let transaction = connection.transaction().unwrap();
+        assert!(!prune_shares(&transaction, 100).unwrap());
+        transaction.commit().unwrap();
+        let shares: Vec<i64> = connection
+            .prepare("SELECT id FROM shares ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(shares, vec![1, 4]);
+        assert_eq!(
+            crate::db::setting(&connection, "shares_pruned_through").unwrap(),
+            Some("90".to_string())
+        );
     }
 
     #[test]
