@@ -252,6 +252,138 @@ async fn consumed_idle_burst_offers_same_cut_standby_during_the_second_commit() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn current_empty_work_reaches_a_waiting_miner_during_an_ordinary_fetch() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let port = rig.config.listeners[0].address.port();
+    let mut warm = Client::connect(port).await;
+    warm.login(&format!("{}.warm", address(8))).await;
+    let previous = warm.job.as_ref().unwrap()["registration_height"]
+        .as_u64()
+        .unwrap();
+    drop(warm);
+    until("the event stream", async || {
+        (rig.node.subscriptions() > 0).then_some(())
+    })
+    .await;
+
+    let (empty_started, empty_request) = oneshot::channel();
+    let (release_empty, empty_pause) = oneshot::channel();
+    let (ordinary_started, ordinary_request) = oneshot::channel();
+    let (release_ordinary, ordinary_pause) = oneshot::channel();
+    {
+        let mut chain = rig.node.chain.lock().unwrap();
+        chain.next_empty_template = Some((empty_started, empty_pause));
+        chain.next_transaction_template = Some((ordinary_started, ordinary_pause));
+        chain.leased = true;
+    }
+    rig.node.cut(&[]);
+    tokio::time::timeout(WAIT, empty_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut client = Client::connect(port).await;
+    let subscription = client
+        .call(
+            "mining.subscribe",
+            json!([
+                "flow-miner/1",
+                "flow",
+                crate::pow::tenq::ALGORITHM_ID,
+                crate::pow::tenq::SPEC_REVISION
+            ]),
+        )
+        .await;
+    client.prefix = hex::decode(subscription["result"]["nonce_prefix"].as_str().unwrap()).unwrap();
+    let login = format!("{}.rig", address(8));
+    assert_eq!(
+        client.call("mining.authorize", json!([login, "x"])).await["result"],
+        true
+    );
+    tokio::time::timeout(WAIT, ordinary_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
+    let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
+    let last_ordinary_age = || async {
+        http.get(&metrics)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("tenrai_pool_job_age_seconds "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let before = last_ordinary_age().await;
+    let started = Instant::now();
+    release_empty.send(()).unwrap();
+    let fallback = tokio::time::timeout(Duration::from_millis(450), async {
+        loop {
+            let frame = client.read().await;
+            if frame["method"] == "mining.notify" {
+                break frame["params"].clone();
+            }
+        }
+    })
+    .await
+    .ok();
+    let fallback_elapsed = fallback.as_ref().map(|_| started.elapsed());
+    assert!(last_ordinary_age().await >= before);
+    if let Some(job) = fallback {
+        assert_eq!(job["registration_height"], previous + 1);
+        assert!(job["single_block"] == true && job.get("block_quota").is_none());
+        assert!(
+            !job["header"]
+                .as_str()
+                .unwrap()
+                .contains(&LEASED_ROOT.to_hex())
+        );
+        let (nonce, block) = client.block_proof(&job, 0);
+        let receipt = client
+            .call(
+                "mining.submit",
+                json!(["rig", job["job_id"], hex::encode(nonce)]),
+            )
+            .await;
+        assert_eq!(receipt["result"], true);
+        until("the fallback block", async || {
+            rig.node.candidates().contains(&block).then_some(())
+        })
+        .await;
+    }
+
+    release_ordinary.send(()).unwrap();
+    loop {
+        let frame = client.read().await;
+        if frame["method"] == "mining.notify"
+            && frame["params"]["header"]
+                .as_str()
+                .unwrap()
+                .contains(&LEASED_ROOT.to_hex())
+        {
+            assert_eq!(frame["params"]["registration_height"], previous + 1);
+            break;
+        }
+    }
+    drop(client);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+    eprintln!("current filler before ordinary RPC release: {fallback_elapsed:?}");
+    assert!(
+        fallback_elapsed.is_some(),
+        "verified current filler must reach the waiting miner"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shares_blocks_credits_and_payouts_flow_end_to_end() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

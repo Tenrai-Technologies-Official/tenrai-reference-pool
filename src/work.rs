@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::BoxFuture;
 use reqwest::StatusCode;
+use std::future::Future;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
@@ -51,6 +52,13 @@ pub struct Work {
 type Reply = oneshot::Sender<Result<Arc<Work>, String>>;
 type LeaseProbe = BoxFuture<'static, (Request, Option<Arc<Work>>)>;
 type EmptyRefill = BoxFuture<'static, Result<Option<Arc<Work>>>>;
+
+type OrdinaryFetch = BoxFuture<'static, (FetchSelection, Result<Arc<Work>>)>;
+struct FetchSelection {
+    request_transactions: bool,
+    reserve_for_standby: bool,
+    standby: bool,
+}
 
 type SyncCheck = BoxFuture<'static, (Result<NodeInfo, NodeError>, Result<SyncStatus, NodeError>)>;
 
@@ -283,6 +291,7 @@ impl Source {
         let mut heights = self.heights.subscribe();
         let mut probe = None;
         let mut refill = None;
+        let mut ordinary = None;
         let mut last_refill_height = None;
         let mut sync_check: Option<SyncCheck> = None;
         loop {
@@ -301,18 +310,18 @@ impl Source {
                     self.active_leases_since_empty = 0;
                 }
                 _ = ticker.tick(), if !self.pending.is_empty() || self.filler_due => {
-                    if !self.pending.is_empty() {
-                        self.serve(&mut probe, refill.is_some()).await;
+                    if ordinary.is_none() && !self.pending.is_empty() {
+                        ordinary = self.serve(&mut probe, refill.is_some());
                     }
-                    if self.filler_due && refill.is_none() && probe.is_none() {
-                        self.filler_due = false;
-                        let height = *self.heights.borrow();
-                        if last_refill_height != Some(height) {
-                            refill = self.refill(height);
-                            if refill.is_some() {
-                                last_refill_height = Some(height);
-                            }
-                        }
+                    if ordinary.is_none() && refill.is_none() && probe.is_none() {
+                        refill = self.start_refill(&mut last_refill_height);
+                    }
+                }
+                (selection, result) = next_result(&mut ordinary) => {
+                    ordinary = None;
+                    self.finish_fetch(selection, result);
+                    if refill.is_none() && probe.is_none() {
+                        refill = self.start_refill(&mut last_refill_height);
                     }
                 }
                 (request, work) = next_result(&mut probe) => {
@@ -349,13 +358,18 @@ impl Source {
             {
                 let _ = request.reply.send(Ok(Arc::clone(&shared.work)));
             }
-            _ => self.pending.push_back(request),
+            _ if self.pending.len() < REQUEST_QUEUE => self.pending.push_back(request),
+            _ => {
+                let _ = request
+                    .reply
+                    .send(Err("the work request queue is full".into()));
+            }
         }
     }
 
-    async fn serve(&mut self, probe: &mut Option<LeaseProbe>, refilling: bool) {
+    fn serve(&mut self, probe: &mut Option<LeaseProbe>, refilling: bool) -> Option<OrdinaryFetch> {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return;
+            return None;
         }
         let height = *self.heights.borrow();
         self.pending.retain(|request| {
@@ -366,13 +380,13 @@ impl Source {
                     .is_none_or(|standby| standby.height >= height)
         });
         if self.pending.is_empty() {
-            return;
+            return None;
         }
         let active = self.pending.iter().any(|request| request.standby.is_none());
         let standby = self.pending.iter().any(|request| request.standby.is_some());
         let optional_pending = refilling || probe.is_some();
         if !active && optional_pending {
-            return;
+            return None;
         }
         if !standby {
             self.active_leases_since_empty = 0;
@@ -388,17 +402,33 @@ impl Source {
             && let Some(started) = self.probe(height)
         {
             *probe = Some(started);
-            return;
+            return None;
         }
-        match self
-            .fetch(if request_transactions {
-                MAX_TRANSACTIONS
-            } else {
-                0
-            })
-            .await
-        {
+        let pending = self.fetch(if request_transactions {
+            MAX_TRANSACTIONS
+        } else {
+            0
+        });
+        let selection = FetchSelection {
+            request_transactions,
+            reserve_for_standby,
+            standby,
+        };
+        Some(Box::pin(async move { (selection, pending.await) }))
+    }
+
+    fn finish_fetch(&mut self, selection: FetchSelection, result: Result<Arc<Work>>) {
+        let FetchSelection {
+            request_transactions,
+            reserve_for_standby,
+            standby,
+        } = selection;
+        match result {
             Ok(work) => {
+                let height = work.template.height();
+                if height < *self.heights.borrow() || work.fetched.elapsed() >= TEMPLATE_LEASE {
+                    return;
+                }
                 self.retry_at = None;
                 if let Some(failed) = self.outage.recovered() {
                     tracing::info!("miners get new work again after {}", waited(failed));
@@ -551,6 +581,20 @@ impl Source {
         reason
     }
 
+    fn start_refill(&mut self, last_refill_height: &mut Option<u64>) -> Option<EmptyRefill> {
+        if !self.filler_due {
+            return None;
+        }
+        self.filler_due = false;
+        let height = *self.heights.borrow();
+        if *last_refill_height == Some(height) {
+            return None;
+        }
+        let refill = self.refill(height)?;
+        *last_refill_height = Some(height);
+        Some(refill)
+    }
+
     /// Fetch one empty template per height while leasing transaction templates.
     fn refill(&self, height: u64) -> Option<EmptyRefill> {
         if self.outage.is_paused() || self.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -614,21 +658,48 @@ impl Source {
         self.filler.send_replace(Some(Arc::clone(work)));
     }
 
-    async fn fetch(&self, max_transactions: usize) -> Result<Arc<Work>> {
-        let template =
-            fetch_template(&self.node, &self.payout, self.chain_id, max_transactions).await?;
-        let hasher = self.hashers.ensure(template.epoch).await?;
-        self.hashers.advance(template.height());
-        tracing::debug!(
-            "template at height {} with {} transactions",
-            template.height(),
-            template.transactions
-        );
-        Ok(Arc::new(Work {
-            template,
-            hasher,
-            fetched: Instant::now(),
-        }))
+    fn fetch(&self, max_transactions: usize) -> impl Future<Output = Result<Arc<Work>>> + use<> {
+        let node = self.node.clone();
+        let payout = self.payout.clone();
+        let chain = self.chain_id;
+        let hashers = Arc::clone(&self.hashers);
+        async move {
+            let started = Instant::now();
+            let response = fetch_template(&node, &payout, chain, max_transactions).await;
+            let rpc_elapsed = started.elapsed();
+            if rpc_elapsed >= NODE_RETRY {
+                tracing::debug!(
+                    max_transactions,
+                    millis = rpc_elapsed.as_millis(),
+                    result = ?response.as_ref().map(|template| template.height()),
+                    "slow mining template request"
+                );
+            }
+            let template = response?;
+            let fetched = Instant::now();
+            let hasher = hashers.ensure(template.epoch).await;
+            let dataset_elapsed = fetched.elapsed();
+            if dataset_elapsed >= NODE_RETRY {
+                tracing::debug!(
+                    epoch = template.epoch,
+                    millis = dataset_elapsed.as_millis(),
+                    ready = hasher.is_ok(),
+                    "slow mining template hasher"
+                );
+            }
+            let hasher = hasher?;
+            hashers.advance(template.height());
+            tracing::debug!(
+                "template at height {} with {} transactions",
+                template.height(),
+                template.transactions
+            );
+            Ok(Arc::new(Work {
+                template,
+                hasher,
+                fetched,
+            }))
+        }
     }
 
     /// Refresh sync status for the public statistics.

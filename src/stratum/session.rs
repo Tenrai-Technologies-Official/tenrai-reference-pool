@@ -16,7 +16,7 @@ use crate::{
     pow::target::{difficulty_of, target_for},
     rate::TokenBucket,
     stats::WorkerKey,
-    work::{TEMPLATE_LEASE, Work},
+    work::{FillerUpdates, TEMPLATE_LEASE, Work},
 };
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -64,6 +64,7 @@ pub(super) struct Session<'a, S> {
     work_since: Instant,
     current_job: Option<Hash384>,
     pending_work: Option<PendingWork>,
+    filler: FillerUpdates,
     standby: Standby,
     empty_burst_enabled: bool,
     empty_burst: Option<EmptyBurst>,
@@ -137,6 +138,7 @@ where
             work_since: now,
             current_job: None,
             pending_work: None,
+            filler: hub.work.filler_updates(),
             standby: Standby::default(),
             empty_burst_enabled: false,
             empty_burst: None,
@@ -162,6 +164,7 @@ where
         let mut heights = self.hub.heights.clone();
         drop(heights.borrow_and_update());
         let mut height_updates = true;
+        let mut filler_updates = true;
         loop {
             let deadline = if self.ready() {
                 last_inbound + self.hub.config.idle_timeout
@@ -179,6 +182,15 @@ where
                 },
                 work = next_work(&mut self.pending_work) => self.assign(work).await,
                 work = next_work(&mut self.standby.pending) => self.assign_standby(work).await,
+                changed = self.filler.changed(), if filler_updates && self.ready()
+                    && self.work.is_none() && self.pending_work.is_some() => {
+                    if changed.is_ok() {
+                        self.fill_current().await
+                    } else {
+                        filler_updates = false;
+                        Ok(())
+                    }
+                }
                 _ = wait_for_burst_end(self.empty_burst.as_ref()) => self.finish_empty_burst().await,
                 changed = heights.changed(), if height_updates
                     && self.pending_work.is_none()
@@ -435,6 +447,7 @@ where
 
     fn queue_work(&mut self, current: Option<Hash384>) -> bool {
         self.standby.pending = None;
+        self.filler.mark_unchanged();
         if let Some(answer) = self
             .hub
             .work
@@ -604,6 +617,28 @@ where
         let Some(filler) = self.hub.work.filler() else {
             return Ok(());
         };
+        self.fill_from(filler).await
+    }
+
+    async fn fill_current(&mut self) -> Result<()> {
+        if let Some((answer, _)) = self.pending_work.as_mut()
+            && let Ok(work) = answer.try_recv()
+        {
+            self.assign(work).await?;
+            if self.work.is_some() {
+                return Ok(());
+            }
+        }
+        let Some(filler) = self.hub.work.filler().filter(|work| {
+            work.template.registration_height == self.hub.registration_height()
+                && work.fetched.elapsed() < TEMPLATE_LEASE
+        }) else {
+            return Ok(());
+        };
+        self.fill_from(filler).await
+    }
+
+    async fn fill_from(&mut self, filler: Arc<Work>) -> Result<()> {
         if self.work.is_some()
             || filler.template.registration_window_end < self.hub.registration_height()
             || self.spent_empty == Some(filler.template.id)

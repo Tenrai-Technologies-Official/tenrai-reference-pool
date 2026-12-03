@@ -235,7 +235,8 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
     let mut active = (0..5).map(|_| enqueue(None)).collect::<Vec<_>>();
     let mut probe = None;
     for receiver in active.iter_mut().take(3) {
-        source.serve(&mut probe, false).await;
+        let (selection, result) = source.serve(&mut probe, false).unwrap().await;
+        source.finish_fetch(selection, result);
         assert_eq!(
             receiver.try_recv().unwrap().unwrap().template.transactions,
             1
@@ -245,7 +246,8 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
             Err(oneshot::error::TryRecvError::Empty)
         ));
     }
-    source.serve(&mut probe, false).await;
+    let (selection, result) = source.serve(&mut probe, false).unwrap().await;
+    source.finish_fetch(selection, result);
     assert_eq!(
         standby.try_recv().unwrap().unwrap().template.transactions,
         0
@@ -254,7 +256,8 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
         active[3].try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    source.serve(&mut probe, false).await;
+    let (selection, result) = source.serve(&mut probe, false).unwrap().await;
+    source.finish_fetch(selection, result);
     assert_eq!(
         active[3].try_recv().unwrap().unwrap().template.transactions,
         1
