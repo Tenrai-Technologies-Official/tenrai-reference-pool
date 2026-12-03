@@ -344,6 +344,78 @@ async fn a_paused_outage_recovers_while_its_periodic_sync_request_is_pending() {
 }
 
 #[tokio::test]
+async fn cold_empty_refill_does_not_block_active_work() {
+    let height = 5;
+    let router = Router::new().route(
+        "/v1/mining/templates",
+        post(move |Json(request): Json<Value>| async move {
+            if request["max_transactions"].as_u64() == Some(0) {
+                Json(document(tenq::SPEC_REVISION, height + 1))
+            } else {
+                Json(transaction_document(height + 1))
+            }
+        }),
+    );
+    let (node, server) = test_server(router).await;
+    let hashers = hashers(TenQMode::Light, || None);
+    let mut source = source(node, Arc::clone(&hashers), height);
+    let (entered, building) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    hashers.lifetime.pause_next(entered, blocked);
+
+    let mut refill = source.refill(height).unwrap();
+    let refilling = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = &mut refill => {
+                assert!(result.unwrap().is_none());
+                false
+            }
+            result = building => {
+                result.unwrap();
+                true
+            }
+        }
+    })
+    .await
+    .expect("the empty refill skips setup or starts the gated build");
+
+    let (reply, mut receive) = oneshot::channel();
+    source.take(Request {
+        reply,
+        excluded: [None, None],
+        issued: BTreeSet::new(),
+        standby: None,
+    });
+    release.send(()).unwrap();
+    // The source loop does not poll the refill while it serves an active request.
+    let started = Instant::now();
+    let served =
+        tokio::time::timeout(Duration::from_secs(3), source.serve(&mut None, refilling)).await;
+    eprintln!(
+        "cold refill pending: {refilling}, active work completed: {}, elapsed: {} ms",
+        served.is_ok(),
+        started.elapsed().as_millis()
+    );
+    drop(refill);
+    served.expect("active work must not wait for the cold refill");
+    assert!(!refilling);
+    let work = receive.try_recv().unwrap().unwrap();
+    assert_eq!(work.template.height(), height);
+    assert_eq!(work.template.transactions, 1);
+    assert!(source.stats.network().work_at.is_some());
+
+    assert!(source.pending.is_empty());
+    assert!(source.filler.borrow().is_none());
+    source.finish_refill(source.refill(height).unwrap().await);
+    let filler = source.filler.borrow().clone().unwrap();
+    assert_eq!(filler.template.transactions, 0);
+    assert!(Arc::ptr_eq(&filler.hasher, &work.hasher));
+
+    hashers.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_pending_empty_refill_allows_active_work_and_discards_an_old_height() {
     let node_height = Arc::new(AtomicU64::new(5));
     let served_height = Arc::clone(&node_height);

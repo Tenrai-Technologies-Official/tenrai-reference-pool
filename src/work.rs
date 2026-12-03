@@ -563,7 +563,10 @@ impl Source {
                 if template.height() != height || *heights.borrow() != height {
                     return Ok(None);
                 }
-                let hasher = hashers.ensure(template.epoch).await?;
+                // Only active work may wait for a cold cache.
+                let Some(hasher) = hashers.get(template.epoch) else {
+                    return Ok(None);
+                };
                 Ok(Some(Arc::new(Work {
                     template,
                     hasher,
