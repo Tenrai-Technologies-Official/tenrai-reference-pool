@@ -5,7 +5,7 @@ use lifetime::{BuildLifetime, SourceControl};
 
 use crate::{
     chain::{Hash384, Lock},
-    node::{NodeClient, NodeError, SyncStatus},
+    node::{NodeClient, NodeError, NodeInfo, SyncStatus},
     outage::{NODE_PATIENCE, NodeOutage, Outage, WAIT_REMINDER, waited},
     pow::{Hasher, Missing, TenQMode, epoch_for, epoch_start, room, template::Template},
     stats::Stats,
@@ -51,9 +51,11 @@ pub struct Work {
 type Reply = oneshot::Sender<Result<Arc<Work>, String>>;
 type LeaseProbe = BoxFuture<'static, (Request, Option<Arc<Work>>)>;
 
-async fn next_probe(probe: &mut Option<LeaseProbe>) -> (Request, Option<Arc<Work>>) {
-    match probe {
-        Some(probe) => probe.await,
+type SyncCheck = BoxFuture<'static, (Result<NodeInfo, NodeError>, Result<SyncStatus, NodeError>)>;
+
+async fn next_result<T>(pending: &mut Option<BoxFuture<'static, T>>) -> T {
+    match pending {
+        Some(pending) => pending.await,
         None => std::future::pending().await,
     }
 }
@@ -273,6 +275,7 @@ impl Source {
         sync.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heights = self.heights.subscribe();
         let mut probe = None;
+        let mut sync_check: Option<SyncCheck> = None;
         loop {
             tokio::select! {
                 request = requests.recv() => match request {
@@ -296,11 +299,18 @@ impl Source {
                         self.refill().await;
                     }
                 }
-                (request, work) = next_probe(&mut probe) => {
+                (request, work) = next_result(&mut probe) => {
                     probe = None;
                     self.finish_probe(request, work);
                 }
-                _ = sync.tick() => self.check_sync().await,
+                _ = sync.tick(), if sync_check.is_none() => {
+                    let node = self.node.clone();
+                    sync_check = Some(Box::pin(async move { tokio::join!(node.info(), node.sync()) }));
+                }
+                (info, status) = next_result(&mut sync_check) => {
+                    sync_check = None;
+                    self.finish_sync(info, status);
+                }
             }
         }
     }
@@ -556,8 +566,11 @@ impl Source {
     }
 
     /// Refresh sync status for the public statistics.
-    async fn check_sync(&mut self) {
-        let (info, status) = tokio::join!(self.node.info(), self.node.sync());
+    fn finish_sync(
+        &self,
+        info: Result<NodeInfo, NodeError>,
+        status: Result<SyncStatus, NodeError>,
+    ) {
         match (info, status) {
             (Ok(info), Ok(status)) if info.chain_id == self.chain_id.to_hex() => {
                 let height = status.finalized_height.min(info.finalized.height);

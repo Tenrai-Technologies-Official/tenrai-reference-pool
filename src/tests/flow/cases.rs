@@ -375,6 +375,45 @@ async fn an_active_request_checks_for_transactions_after_an_empty_standby() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_sync_check_does_not_delay_new_work() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(7))).await;
+    let first = client.job.clone().unwrap();
+    let previous_height = first["registration_height"].as_u64().unwrap();
+
+    let (requested, started) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    rig.node.chain.lock().unwrap().next_sync = Some((requested, paused));
+    tokio::time::timeout(WAIT, started).await.unwrap().unwrap();
+    let started = Instant::now();
+    rig.node.cut(&[]);
+    let replacement = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let notice = client.read().await;
+            if notice["method"] == "mining.notify"
+                && notice["params"]["registration_height"].as_u64() == Some(previous_height + 1)
+            {
+                return notice["params"].clone();
+            }
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+
+    let replacement = replacement.expect("a Cut job must arrive while the sync check is pending");
+    eprintln!(
+        "new Cut job arrived after {} ms with sync pending",
+        elapsed.as_millis()
+    );
+    assert_ne!(replacement["job_id"], first["job_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn standby_requires_the_predecessor_and_both_acknowledgements_are_durable() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

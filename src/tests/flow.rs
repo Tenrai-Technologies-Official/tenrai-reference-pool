@@ -67,6 +67,7 @@ struct Chain {
     empty_templates_before_pause: usize,
     next_transaction_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     transaction_templates: u64,
+    next_sync: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     submit_busy: bool,
 }
 
@@ -238,7 +239,14 @@ async fn info(State(node): State<FakeNode>) -> Json<Value> {
 }
 
 async fn sync(State(node): State<FakeNode>) -> Json<Value> {
-    let height = node.chain.lock().unwrap().height;
+    let (height, pause) = {
+        let mut chain = node.chain.lock().unwrap();
+        (chain.height, chain.next_sync.take())
+    };
+    if let Some((requested, release)) = pause {
+        let _ = requested.send(());
+        let _ = release.await;
+    }
     Json(json!({"synced": true, "finalized_height": height, "behind_by": 0, "peers": 1}))
 }
 
