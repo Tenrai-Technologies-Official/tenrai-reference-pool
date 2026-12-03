@@ -212,7 +212,7 @@ where
             }
             Ok(receipts)
         };
-        let receipts = match self.record_with_standby(recorded, updates).await? {
+        let receipts = match self.record_with_standby(recorded, updates, None).await? {
             Ok(receipts) => receipts,
             Err(AcceptanceError::Busy) => {
                 self.jobs.release(first_job, first_nonce);

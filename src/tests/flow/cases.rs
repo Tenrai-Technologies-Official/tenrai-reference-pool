@@ -114,6 +114,144 @@ async fn opted_in_idle_job_credits_only_two_nonce_distinct_blocks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consumed_idle_burst_offers_same_cut_standby_during_the_second_commit() {
+    let rig = rig().await;
+    rig.node.chain.lock().unwrap().report_idle_mempool = true;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+    assert_eq!(
+        client.call("mining.enable_empty_burst", json!([])).await["result"],
+        true
+    );
+    until("the event stream", async || {
+        (rig.node.subscriptions() > 0).then_some(())
+    })
+    .await;
+    rig.node.cut(&[]);
+    let old = loop {
+        let frame = client.read().await;
+        if frame["method"] == "mining.notify" && frame["params"]["block_quota"] == 2 {
+            break frame["params"].clone();
+        }
+    };
+    let (first_nonce, first_block) = client.block_proof(&old, 0);
+    let after_first = u64::from_le_bytes(first_nonce[..8].try_into().unwrap()) + 1;
+    let (second_nonce, second_block) = client.block_proof(&old, after_first);
+    let first = json!(["rig", old["job_id"], hex::encode(first_nonce)]);
+    let second = json!(["rig", old["job_id"], hex::encode(second_nonce)]);
+    let (requested, request) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    rig.node.chain.lock().unwrap().next_transaction_template = Some((requested, paused));
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let first_id = client.send("mining.submit", first.clone()).await;
+    tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+    let prefetched_since = crate::db::now_millis();
+    release.send(()).unwrap();
+    let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
+    let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
+    until("the same-cut replacement", async || {
+        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+        let age = text
+            .lines()
+            .find_map(|line| line.strip_prefix("tenrai_pool_job_age_seconds "))?
+            .parse::<f64>()
+            .ok()?;
+        (crate::db::now_millis().saturating_sub((age * 1_000.0).round() as u64) >= prefetched_since)
+            .then_some(())
+    })
+    .await;
+    lock.execute_batch("COMMIT").unwrap();
+    loop {
+        let frame = client.read().await;
+        if frame["id"] == first_id {
+            assert_eq!(frame["result"], true);
+            break;
+        }
+        assert_ne!(frame["method"], "mining.standby");
+    }
+
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let templates = rig.node.templates();
+    let second_id = client.send("mining.submit", second.clone()).await;
+    let started = Instant::now();
+    let offer = tokio::time::timeout(Duration::from_millis(450), async {
+        loop {
+            let frame = client.read().await;
+            assert_ne!(frame["id"], second_id);
+            assert_ne!(frame["method"], "mining.notify");
+            if frame["method"] == "mining.standby" {
+                assert_eq!(frame["params"]["replaces"], old["job_id"]);
+                assert!(frame["params"].get("batchable").is_none());
+                let ready = frame["params"]["job"].clone();
+                assert_eq!(ready["registration_height"], old["registration_height"]);
+                assert_ne!(ready["job_id"], old["job_id"]);
+                assert!(ready["block_quota"].is_null());
+                break ready;
+            }
+        }
+    })
+    .await
+    .ok();
+    let before_commit = offer.as_ref().map(|_| started.elapsed());
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let count = |db: &rusqlite::Connection| -> u64 {
+        db.query_row("SELECT COUNT(*) FROM accepted_work", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&read), 1);
+    assert_eq!(rig.node.templates(), templates);
+    assert!(!rig.node.candidates().contains(&second_block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+
+    let mut second_acked = false;
+    let successor = loop {
+        let frame = client.read().await;
+        if frame["id"] == second_id {
+            assert_eq!(frame["result"], true);
+            second_acked = true;
+        }
+        if frame["method"] == "mining.notify" {
+            assert!(second_acked);
+            break frame["params"].clone();
+        }
+    };
+    if let Some(offer) = &offer {
+        assert_eq!(&successor, offer);
+    }
+    let (nonce, third_block) = client.block_proof(&successor, 0);
+    let third = json!(["rig", successor["job_id"], hex::encode(nonce)]);
+    for proof in [third, first, second] {
+        assert_eq!(client.call("mining.submit", proof).await["result"], true);
+    }
+    let after_second = u64::from_le_bytes(second_nonce[..8].try_into().unwrap()) + 1;
+    let (nonce, stale) = client.block_proof(&old, after_second);
+    let proof = json!(["rig", old["job_id"], hex::encode(nonce)]);
+    assert_eq!(client.call("mining.submit", proof).await["error"][0], 21);
+    assert_eq!(count(&read), 3);
+    until("the three committed blocks", async || {
+        let blocks = rig.node.candidates();
+        [first_block, second_block, third_block]
+            .iter()
+            .all(|block| blocks.contains(block))
+            .then_some(())
+    })
+    .await;
+    assert!(!rig.node.candidates().contains(&stale));
+    drop(read);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+    eprintln!("two-proof standby notice before the second commit: {before_commit:?}");
+    assert!(before_commit.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shares_blocks_credits_and_payouts_flow_end_to_end() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

@@ -84,7 +84,7 @@ where
                 let hub = self.hub;
                 let recorded = hub.record_share(request, accepted.pending);
                 let receipt = if refill || updates.is_some() {
-                    self.record_with_standby(recorded, updates).await?
+                    self.record_with_standby(recorded, updates, None).await?
                 } else {
                     recorded.await
                 };

@@ -157,12 +157,18 @@ where
         }
         let template = accepted.job.work.template.id;
         let prefetched = first && fresh && !retargeted && self.request_replacement(template);
+        let standby = self
+            .empty_burst
+            .as_ref()
+            .filter(|_| !first && !retargeted && self.standby.batches())
+            .and_then(|burst| burst.replacement.clone());
+        let prepare_successor = standby.is_some();
         let updates = self.filler_while_recording(&accepted.job, true, retargeted);
         let request = self.accepted_work(&accepted, &key);
         let hub = self.hub;
         let recorded = hub.record_share(request, accepted.pending);
-        let result = if updates.is_some() {
-            self.record_with_standby(recorded, updates).await?
+        let result = if updates.is_some() || prepare_successor {
+            self.record_with_standby(recorded, updates, standby).await?
         } else {
             recorded.await
         };
@@ -175,6 +181,9 @@ where
             Err(AcceptanceError::Busy) => {
                 if prefetched {
                     self.cancel_replacement();
+                }
+                if prepare_successor {
+                    self.standby.discard();
                 }
                 if switched_cut {
                     if first {
@@ -203,6 +212,14 @@ where
             .await?;
         if switched_cut {
             self.close_empty_burst();
+            self.request_standby();
+            return Ok(());
+        }
+        if prepare_successor
+            && let Some(notice) = self.promote_standby(template, accepted.job.id, None, false)
+        {
+            self.empty_burst = None;
+            self.send(ServerMessage::Notify(notice)).await?;
             self.request_standby();
             return Ok(());
         }

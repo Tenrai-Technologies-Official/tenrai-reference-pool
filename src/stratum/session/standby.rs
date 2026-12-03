@@ -82,6 +82,11 @@ impl Standby {
             self.issued.insert(work.template.id);
         }
     }
+
+    fn arm(&mut self, work: &Work) {
+        self.armed = true;
+        self.track(work);
+    }
 }
 
 impl<S> Session<'_, S>
@@ -138,8 +143,7 @@ where
             && self.current_job == Some(job.id)
             && job.work.template.registration_height == self.hub.registration_height()
         {
-            self.standby.armed = true;
-            self.standby.track(&job.work);
+            self.standby.arm(&job.work);
             self.request_standby();
         }
     }
@@ -189,6 +193,7 @@ where
         &mut self,
         recorded: impl Future<Output = Result<T, AcceptanceError>>,
         mut updates: Option<FillerUpdates>,
+        mut ready: Option<Arc<Work>>,
     ) -> Result<Result<T, AcceptanceError>> {
         tokio::pin!(recorded);
         let mut switched = false;
@@ -196,6 +201,9 @@ where
             let sent = tokio::select! {
                 biased;
                 receipt = &mut recorded => break receipt,
+                Some(work) = async { ready.take() }, if ready.is_some() => {
+                    self.assign_standby(Ok(work)).await
+                }
                 work = next_work(&mut self.standby.pending), if self.standby.pending.is_some() => {
                     self.assign_standby(work).await
                 }
@@ -242,18 +250,30 @@ where
 
     pub(super) async fn assign_standby(&mut self, work: Result<Arc<Work>, String>) -> Result<()> {
         self.standby.pending = None;
+        let burst = self.empty_burst.is_some();
+        if burst && self.standby.issued.len() >= MAX_TEMPLATES {
+            return Ok(());
+        }
         let Some(prepared) = work.ok().and_then(|work| self.prepare_standby(&work)) else {
             return Ok(());
         };
+        if burst
+            && !self.standby.armed
+            && let Some(active) = self.work.as_ref()
+        {
+            self.standby.arm(active);
+        }
         self.standby.track(&prepared.job.work);
         let offer = ServerMessage::Standby {
             replaces: prepared.replaces.to_hex(),
             job: prepared.notice.clone(),
-            batchable: self.standby.batch && prepared.job.work.template.transactions == 0,
+            batchable: self.standby.batch && !burst && prepared.job.work.template.transactions == 0,
         };
         self.standby.ready.push_back(prepared);
         self.send(offer).await?;
-        self.request_standby();
+        if !burst {
+            self.request_standby();
+        }
         Ok(())
     }
 
