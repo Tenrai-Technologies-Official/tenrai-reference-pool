@@ -243,6 +243,59 @@ fn current_first_attempts_and_old_replays_get_bounded_disjoint_turns() {
     assert_eq!(next_page.unwrap().block.id, 400);
 }
 
+#[test]
+fn recent_retries_skip_sparse_history_without_taking_other_slots_or_unready_work() {
+    let c = memory();
+    c.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<12834)
+         INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,found_at,
+                            network_difficulty,round_work,fee_bps,progress)
+         SELECT n*10,printf('%096x',n*10),0,1,1,1,80,200,0,1,1,0,
+                CASE WHEN n<=12360 THEN 2 WHEN n<=12480 THEN 1 ELSE 0 END FROM seq;
+         WITH variations(id,status,progress,height,window_end) AS (VALUES
+           (128341,0,0,99,200),(128342,0,0,99,200),(128344,0,0,99,200),(128346,0,0,99,200),
+           (128348,0,0,99,200),(128350,1,0,99,200),(128352,0,1,99,200),(128354,0,0,99,200),
+           (128356,0,0,99,99),(128358,0,0,100,200),(128360,2,0,99,200))
+         INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,found_at,
+                            network_difficulty,round_work,fee_bps,progress)
+         SELECT id,printf('%096x',id),0,status,1,1,height,window_end,0,1,1,0,progress FROM variations;
+         INSERT INTO found_payload(block_id,retry_at,header,body_hex)
+         SELECT id,CASE id WHEN 128341 THEN 12000 WHEN 128342 THEN 5000 WHEN 128344 THEN 4000
+                 WHEN 128346 THEN 4500 WHEN 128348 THEN 0 WHEN 128354 THEN 6500 ELSE 5000 END,
+                zeroblob(312),'00' FROM blocks;",
+    )
+    .unwrap();
+    let ids = |page: Vec<read::Payload>| {
+        page.into_iter()
+            .map(|payload| payload.block.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(read::fresh_payloads(&c, 0, 2, 100).unwrap()), [128348]);
+    assert_eq!(
+        ids(read::recent_retries(&c, 0, 2, 100, 6000).unwrap()),
+        [128344, 128346]
+    );
+    assert_eq!(
+        ids(read::recent_retries(&c, 1, 2, 100, 6000).unwrap()),
+        [128341]
+    );
+    let (_, older) = read::replay_payload(&c, Default::default(), 0, 2, 100, 6000).unwrap();
+    assert!(older.is_none());
+    c.execute("UPDATE blocks SET status=0,progress=0 WHERE id=10", [])
+        .unwrap();
+    let (_, older) = read::replay_payload(&c, Default::default(), 0, 2, 100, 6000).unwrap();
+    assert_eq!(older.unwrap().block.id, 10);
+    c.execute(
+        "UPDATE found_payload SET retry_at=11000 WHERE block_id IN (128344,128346)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        ids(read::recent_retries(&c, 0, 2, 100, 6000).unwrap()),
+        [128342]
+    );
+}
+
 #[tokio::test]
 async fn registered_work_skips_submissions_and_retains_payload_until_reward_credit() {
     let path = temp_path("accepted-settlement").with_extension("sqlite");

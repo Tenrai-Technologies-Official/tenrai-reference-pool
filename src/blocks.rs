@@ -197,6 +197,23 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
                     match hub
                         .blocks
                         .reader
+                        .read(move |c| read::recent_retries(c, slot, workers, height, now_millis()))
+                        .await
+                    {
+                        Ok(page) => {
+                            if submit_page(&hub, &node, page).await {
+                                tokio::time::sleep(OUTBOX_IDLE).await;
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!("cannot read due found-work retries: {error:#}")
+                        }
+                    }
+                    let height = hub.registration_height();
+                    match hub
+                        .blocks
+                        .reader
                         .read(move |c| {
                             read::replay_payload(c, cursor, slot, workers, height, now_millis())
                         })

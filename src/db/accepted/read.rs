@@ -5,8 +5,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const OPEN_PAGE: usize = 256;
 pub const PAYLOAD_PAGE: usize = 16;
 pub(crate) const PAYLOAD_RETRY_MILLIS: u64 = 5_000;
-const FRESH_ID_WINDOW: i64 = 512;
+const RECENT_ID_WINDOW: i64 = 512;
 const FRESH_ANCHOR_LOOKBACK: i64 = 2;
+const RECENT_RETRY_PAGE: i64 = 2;
 const REPLAY_SCAN: i64 = 256;
 
 pub fn open_page(
@@ -116,13 +117,52 @@ pub fn fresh_payloads(
     query
         .query_map(
             params![
-                FRESH_ID_WINDOW,
+                RECENT_ID_WINDOW,
                 slots,
                 slot,
                 height,
                 (anchor - FRESH_ANCHOR_LOOKBACK).max(0),
                 anchor,
                 PAYLOAD_PAGE as i64
+            ],
+            |row| payload(connection, row),
+        )?
+        .collect()
+}
+
+pub fn recent_retries(
+    connection: &Connection,
+    slot: usize,
+    slots: usize,
+    height: u64,
+    now: u64,
+) -> rusqlite::Result<Vec<Payload>> {
+    let (slot, slots) = partition(slot, slots)?;
+    let height = i64::try_from(height).map_err(|_| invalid("invalid registration height"))?;
+    let mut query = connection.prepare_cached(
+        "WITH due AS MATERIALIZED (
+           SELECT p.block_id,p.retry_at FROM found_payload p NOT INDEXED
+           CROSS JOIN blocks b ON b.id=p.block_id
+           WHERE p.block_id > (SELECT MAX(block_id) FROM found_payload)-?1
+             AND p.block_id % ?2 = ?3 AND b.status=0 AND b.progress=0
+             AND b.height<?4 AND b.window_end>=?4
+             AND p.retry_at>0 AND (p.retry_at<=?5 OR p.retry_at>?6)
+           ORDER BY p.retry_at,p.block_id LIMIT ?7
+         )
+         SELECT p.block_id,p.header,p.body_hex FROM due
+         CROSS JOIN found_payload p ON p.block_id=due.block_id
+         ORDER BY due.retry_at,due.block_id",
+    )?;
+    query
+        .query_map(
+            params![
+                RECENT_ID_WINDOW,
+                slots,
+                slot,
+                height,
+                crate::db::int(now.into()),
+                crate::db::int(now.saturating_add(PAYLOAD_RETRY_MILLIS).into()),
+                RECENT_RETRY_PAGE,
             ],
             |row| payload(connection, row),
         )?
