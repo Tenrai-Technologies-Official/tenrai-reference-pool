@@ -412,7 +412,7 @@ impl Payouts {
             );
             return Sending::Unknown;
         }
-        let (scope, supports_deferral) = match self
+        let (scope, supports_deferral, supports_durable_deferral) = match self
             .wallet
             .payment_scope(self.network, self.chain_id)
             .await
@@ -451,7 +451,11 @@ impl Payouts {
                 subtract,
                 &scope,
                 recovery_only,
-                supports_deferral,
+                if recovery_only {
+                    supports_durable_deferral
+                } else {
+                    supports_deferral
+                },
                 self.settings.fee_max,
             )
             .await

@@ -2,56 +2,49 @@ use super::*;
 use crate::db::{self, Op, READERS};
 
 #[test]
-fn checkpoint_truncates_only_after_backfilling_and_releasing_readers() {
+fn checkpoint_backfills_without_truncating_the_wal() {
     let path = crate::test_support::temp_path("checkpoint-active-reader").with_extension("sqlite");
+    let wal = path.with_extension("sqlite-wal");
     let writer = db::connect(&path, false).unwrap();
     let checkpoint = db::connect(&path, false).unwrap();
     checkpoint.busy_timeout(Duration::ZERO).unwrap();
     let reader = db::connect(&path, true).unwrap();
-    let page_bytes = writer
-        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+    writer
+        .pragma_update(None, "journal_size_limit", 16_384)
         .unwrap();
     writer
         .execute_batch(
             "CREATE TABLE work (id INTEGER PRIMARY KEY, payload BLOB);
-             INSERT INTO work VALUES(1,zeroblob(8192));",
+         INSERT INTO work VALUES(1,zeroblob(65536));",
         )
         .unwrap();
-    reader.execute_batch("BEGIN").unwrap();
-    assert_eq!(
+    let count = || {
         reader
             .query_row("SELECT COUNT(*) FROM work", [], |row| row.get::<_, u64>(0))
-            .unwrap(),
-        1
-    );
+            .unwrap()
+    };
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(count(), 1);
     writer
-        .execute("INSERT INTO work VALUES(2,zeroblob(8192))", [])
+        .execute("INSERT INTO work VALUES(2,zeroblob(65536))", [])
         .unwrap();
 
-    let (_, frames, copied) =
-        checkpoint_status(&checkpoint, "PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    let (_, frames, copied) = checkpoint_once(&checkpoint).unwrap();
     assert!(frames > copied);
-    assert!(!checkpoint_once(&checkpoint, page_bytes, 0).unwrap());
-
-    reader.execute_batch("ROLLBACK; BEGIN").unwrap();
-    assert_eq!(
-        reader
-            .query_row("SELECT COUNT(*) FROM work", [], |row| row.get::<_, u64>(0))
-            .unwrap(),
-        2
-    );
-    let (_, frames, copied) =
-        checkpoint_status(&checkpoint, "PRAGMA wal_checkpoint(PASSIVE)").unwrap();
-    assert_eq!(frames, copied);
-    assert!(frames > 0);
-    assert!(!checkpoint_once(&checkpoint, page_bytes, 0).unwrap());
-
+    assert_eq!(count(), 1);
     reader.execute_batch("ROLLBACK").unwrap();
-    assert!(checkpoint_once(&checkpoint, page_bytes, 0).unwrap());
-    assert_eq!(
-        checkpoint_status(&checkpoint, "PRAGMA wal_checkpoint(PASSIVE)").unwrap(),
-        (false, 0, 0)
-    );
+    let allocated = std::fs::metadata(&wal).unwrap().len();
+    assert!(allocated > 16_384);
+    let (busy, frames, copied) = checkpoint_once(&checkpoint).unwrap();
+    assert!(!busy && frames > 0);
+    assert_eq!(frames, copied);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), allocated);
+
+    writer
+        .execute("INSERT INTO work VALUES(3,zeroblob(0))", [])
+        .unwrap();
+    assert_eq!(count(), 3);
+    assert!(std::fs::metadata(&wal).unwrap().len() < allocated);
     drop((reader, checkpoint, writer));
     std::fs::remove_file(path).unwrap();
 }

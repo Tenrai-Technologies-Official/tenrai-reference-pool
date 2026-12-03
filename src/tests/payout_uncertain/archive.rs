@@ -8,6 +8,7 @@ struct Daemon {
     chain: String,
     lose_ack: bool,
     supports_deferral: bool,
+    supports_durable_deferral: bool,
     supports_compound_limit: bool,
     preflight: Option<Preflight>,
     pending_sends: u64,
@@ -19,6 +20,8 @@ struct Daemon {
 #[derive(Clone, Copy, Debug)]
 enum Preflight {
     Valid(&'static str),
+    LoseReply,
+    RecoverReply,
     WrongArchive,
     WrongRpcId,
     SignedFields,
@@ -42,6 +45,7 @@ async fn serving_archive(
         chain: test_support::CHAIN.to_hex(),
         lose_ack: true,
         supports_deferral: false,
+        supports_durable_deferral: false,
         supports_compound_limit: false,
         preflight: None,
         pending_sends: 0,
@@ -68,7 +72,8 @@ async fn serving_archive(
                             "live":true,"outputs":9,"pending_sends":daemon.pending_sends,
                             "durable_request_ids":true,
                             "request_archive_id":daemon.archive,"account":daemon.account,
-                            "send_many_preflight_deferral":daemon.supports_deferral});
+                            "send_many_preflight_deferral":daemon.supports_deferral,
+                            "send_many_durable_preflight_deferral":daemon.supports_durable_deferral});
                         if let Some(open) = daemon.compounds_open {
                             status["pending_compounds"] = json!(open);
                         }
@@ -104,13 +109,22 @@ async fn serving_archive(
                             Some(Err("request scope mismatch"))
                         } else if let Some(mode) = daemon.preflight.take() {
                             assert_eq!(parameters["allow_preflight_deferral"], true);
-                            assert_eq!(parameters["recovery_only"], false);
+                            assert_eq!(
+                                parameters["recovery_only"],
+                                matches!(mode, Preflight::RecoverReply)
+                            );
                             let mut result = json!({
                                 "outcome":"deferred","reason":"node_sync","request_id":request_id,
                                 "request_archive_id":daemon.archive,"account":daemon.account,"chain_id":daemon.chain,
                             });
+                            let mut lose_reply = false;
                             match mode {
                                 Preflight::Valid(reason) => result["reason"] = json!(reason),
+                                Preflight::LoseReply => {
+                                    daemon.preflight = Some(Preflight::RecoverReply);
+                                    lose_reply = true;
+                                }
+                                Preflight::RecoverReply => {}
                                 Preflight::WrongArchive => {
                                     result["request_archive_id"] = json!("70".repeat(32))
                                 }
@@ -121,7 +135,7 @@ async fn serving_archive(
                                 }
                                 Preflight::UnknownReason => result["reason"] = json!("unknown"),
                             }
-                            Some(Ok(result))
+                            (!lose_reply).then_some(Ok(result))
                         } else {
                             let mut authority = Connection::open(&journal).unwrap();
                             authority
@@ -205,6 +219,63 @@ fn effects(journal: &Path) -> i64 {
         .unwrap()
         .query_row("SELECT COUNT(*) FROM effects", [], |row| row.get(0))
         .unwrap()
+}
+
+#[tokio::test]
+async fn lost_preflight_reply_can_recover_the_same_reserved_payout_after_reopen() {
+    let path = test_support::temp_path("pool-lost-deferral").with_extension("sqlite");
+    let journal = test_support::temp_path("daemon-lost-deferral").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.supports_deferral = true;
+        state.supports_durable_deferral = true;
+        state.preflight = Some(Preflight::LoseReply);
+        state.lose_ack = false;
+    }
+    let (payouts, writer) = service(&path, base.clone(), true).await;
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+    let recipients = [(test_support::address(2), RESERVED)];
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &[1]).await,
+        Sending::Unknown
+    );
+    assert_reserved(&payouts, id, &request_id).await;
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+
+    let (payouts, writer) = service(&path, base, false).await;
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &[1]).await,
+        Sending::Unknown
+    );
+    assert_reserved(&payouts, id, &request_id).await;
+    assert_eq!(effects(&journal), 0);
+    assert_eq!(
+        payouts.send(id, &request_id, &recipients, &[1]).await,
+        Sending::Sent
+    );
+    assert_eq!(effects(&journal), 1);
+    let mut calls = sends(&daemon);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["recovery_only"], false);
+    assert_eq!(calls[1]["recovery_only"], true);
+    assert_eq!(calls[2]["recovery_only"], false);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["allow_preflight_deferral"] == true)
+    );
+    for call in &mut calls {
+        call.as_object_mut().unwrap().remove("recovery_only");
+    }
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0], calls[2]);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
 }
 
 #[tokio::test]
@@ -591,7 +662,7 @@ async fn crash_after_intent_before_post_and_unbound_old_rows_remain_reserved_wit
     let (payouts, writer) = service(&path, base.clone(), true).await;
     let original = payouts.reader.read(read::open_payouts).await.unwrap();
     let (id, request_id) = (original[0].id, original[0].request_id.clone());
-    let (scope, _) = payouts
+    let (scope, _, _) = payouts
         .wallet
         .payment_scope(payouts.network, payouts.chain_id)
         .await

@@ -1,4 +1,4 @@
-use super::{CHECKPOINT_EVERY, WAL_LIMIT_BYTES};
+use super::CHECKPOINT_EVERY;
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{
@@ -69,9 +69,6 @@ impl Drop for Owner {
 }
 
 fn checkpoint(connection: Connection, stop: Arc<Stop>) {
-    let page_bytes: i64 = connection
-        .pragma_query_value(None, "page_size", |row| row.get(0))
-        .unwrap_or(4_096);
     loop {
         let requested = stop
             .requested
@@ -86,11 +83,13 @@ fn checkpoint(connection: Connection, stop: Arc<Stop>) {
         }
         drop(requested);
         let started = Instant::now();
-        match checkpoint_once(&connection, page_bytes, WAL_LIMIT_BYTES) {
-            Ok(truncated) if truncated || started.elapsed() > Duration::from_secs(2) => {
+        match checkpoint_once(&connection) {
+            Ok((busy, frames, copied)) if started.elapsed() > Duration::from_secs(2) => {
                 tracing::debug!(
-                    "database checkpoint{} took {} ms",
-                    if truncated { " with truncation" } else { "" },
+                    busy,
+                    frames,
+                    copied,
+                    "database checkpoint took {} ms",
                     started.elapsed().as_millis()
                 );
             }
@@ -100,21 +99,11 @@ fn checkpoint(connection: Connection, stop: Arc<Stop>) {
     }
 }
 
-fn checkpoint_once(
-    connection: &Connection,
-    page_bytes: i64,
-    wal_limit: i64,
-) -> rusqlite::Result<bool> {
-    let (busy, frames, copied) = checkpoint_status(connection, "PRAGMA wal_checkpoint(PASSIVE)")?;
-    if busy || frames != copied || frames.saturating_mul(page_bytes) <= wal_limit {
-        return Ok(false);
-    }
-    let (busy, frames, copied) = checkpoint_status(connection, "PRAGMA wal_checkpoint(TRUNCATE)")?;
-    Ok(!busy && frames == 0 && copied == 0)
-}
-
-fn checkpoint_status(connection: &Connection, sql: &str) -> rusqlite::Result<(bool, i64, i64)> {
-    connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+fn checkpoint_once(connection: &Connection) -> rusqlite::Result<(bool, i64, i64)> {
+    // Leave WAL recycling to the writer. TRUNCATE can hold its lock during disk sync.
+    connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
 }
 
 #[cfg(test)]

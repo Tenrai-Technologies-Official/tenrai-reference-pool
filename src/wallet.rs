@@ -90,6 +90,8 @@ pub struct Status {
     #[serde(default)]
     pub send_many_preflight_deferral: bool,
     #[serde(default)]
+    pub send_many_durable_preflight_deferral: bool,
+    #[serde(default)]
     pub request_archive_id: Option<String>,
     #[serde(default)]
     pub account: Option<u32>,
@@ -231,7 +233,7 @@ impl Wallet {
         &self,
         network: Network,
         chain: Hash384,
-    ) -> Result<(RequestScope, bool), WalletError> {
+    ) -> Result<(RequestScope, bool, bool), WalletError> {
         let status = self.status().await?;
         if !status.durable_request_ids
             || status.network != network.name()
@@ -265,6 +267,7 @@ impl Wallet {
                 chain_id: status.chain_id,
             },
             status.send_many_preflight_deferral,
+            status.send_many_durable_preflight_deferral,
         ))
     }
 
@@ -342,7 +345,7 @@ impl Wallet {
         subtract_fee: bool,
         scope: &RequestScope,
         recovery_only: bool,
-        supports_deferral: bool,
+        allow_deferral: bool,
         maximum_fee: Option<u64>,
     ) -> Result<Receipt, WalletError> {
         self.send_many_request(
@@ -352,7 +355,7 @@ impl Wallet {
             subtract_fee,
             false,
             Some((scope, recovery_only)),
-            supports_deferral && !recovery_only,
+            allow_deferral,
             maximum_fee,
         )
         .await
@@ -408,7 +411,7 @@ impl Wallet {
                 }
                 Some("deferred") => {
                     if allow_deferral
-                        && let Some((scope, false)) = binding
+                        && let Some((scope, _)) = binding
                         && let Some(reason @ ("node_sync" | "compound_needed")) =
                             value.get("reason").and_then(Value::as_str)
                         && value
