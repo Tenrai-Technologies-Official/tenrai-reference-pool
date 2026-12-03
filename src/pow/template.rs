@@ -49,6 +49,8 @@ pub struct TemplateResponse {
     pub payload_mass: u64,
     pub reward_lock: String,
     pub body_hex: String,
+    #[serde(default)]
+    pub mempool_empty: bool,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -88,6 +90,7 @@ pub struct Template {
     pub registration_window_end: u64,
     pub epoch: u32,
     pub transactions: u32,
+    pub mempool_empty: bool,
     pub body_hex: String,
 }
 
@@ -146,6 +149,7 @@ impl Template {
             registration_window_end: response.registration_window_end,
             epoch,
             transactions,
+            mempool_empty: response.mempool_empty && transactions == 0,
             body_hex: response.body_hex,
         })
     }

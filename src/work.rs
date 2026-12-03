@@ -438,7 +438,12 @@ impl Source {
                     .position(|request| !request.reply.is_closed() && request.accepts(&work))
                     && let Some(request) = self.pending.remove(index)
                 {
+                    let needs_filler =
+                        self.filler.borrow().as_ref().is_none_or(|filler| {
+                            filler.template.height() != work.template.height()
+                        });
                     let delivered = request.reply.send(Ok(work)).is_ok();
+                    self.filler_due |= needs_filler;
                     self.active_leases_since_empty = self
                         .active_leases_since_empty
                         .saturating_add(u8::from(delivered && standby))
@@ -551,10 +556,11 @@ impl Source {
         if self.outage.is_paused() || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return None;
         }
+        let epoch = epoch_for(height.checked_add(1)?)?;
+        let hasher = self.hashers.get(epoch)?;
         let node = self.node.clone();
         let payout = self.payout.clone();
         let chain = self.chain_id;
-        let hashers = Arc::clone(&self.hashers);
         let heights = self.heights.subscribe();
         Some(Box::pin(async move {
             tokio::time::timeout(TEMPLATE_LEASE, async {
@@ -563,10 +569,6 @@ impl Source {
                 if template.height() != height || *heights.borrow() != height {
                     return Ok(None);
                 }
-                // Only active work may wait for a cold cache.
-                let Some(hasher) = hashers.get(template.epoch) else {
-                    return Ok(None);
-                };
                 Ok(Some(Arc::new(Work {
                     template,
                     hasher,

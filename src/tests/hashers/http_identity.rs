@@ -61,6 +61,49 @@ fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
 }
 
 #[tokio::test]
+async fn only_active_templates_request_the_optional_mempool_marker() {
+    let router = Router::new().route(
+        "/v1/mining/templates",
+        post(|Json(request): Json<Value>| async move {
+            let limit = request["max_transactions"].as_u64().unwrap();
+            if limit == 0 {
+                assert!(request.get("report_mempool_empty").is_none());
+            } else {
+                assert_eq!(request["report_mempool_empty"], true);
+            }
+            let mut response = document(tenq::SPEC_REVISION, 2);
+            if limit == 2 {
+                response["mempool_empty"] = json!(true);
+            }
+            Json(response)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: url::Url = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let (stop, stopping) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = stopping.await;
+            })
+            .await
+            .unwrap();
+    });
+    let node = NodeClient::new(url.clone(), url).unwrap();
+    let payout = crate::test_support::address(1);
+    for (limit, expected) in [(0, false), (1, false), (2, true)] {
+        assert_eq!(
+            node.template(&payout, limit).await.unwrap().mempool_empty,
+            expected
+        );
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn http_work_identity_is_checked_before_tables_and_enables_prefetch() {
     let height = epoch_start(1) - PREFETCH_HEIGHTS - 1;
     let revision = Arc::new(AtomicU32::new(tenq::SPEC_REVISION - 1));
@@ -358,59 +401,38 @@ async fn cold_empty_refill_does_not_block_active_work() {
     );
     let (node, server) = test_server(router).await;
     let hashers = hashers(TenQMode::Light, || None);
-    let mut source = source(node, Arc::clone(&hashers), height);
-    let (entered, building) = oneshot::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
-    hashers.lifetime.pause_next(entered, blocked);
-
-    let mut refill = source.refill(height).unwrap();
-    let refilling = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::select! {
-            result = &mut refill => {
-                assert!(result.unwrap().is_none());
-                false
-            }
-            result = building => {
-                result.unwrap();
-                true
-            }
-        }
-    })
-    .await
-    .expect("the empty refill skips setup or starts the gated build");
-
-    let (reply, mut receive) = oneshot::channel();
-    source.take(Request {
-        reply,
-        excluded: [None, None],
-        issued: BTreeSet::new(),
-        standby: None,
-    });
-    release.send(()).unwrap();
-    // The source loop does not poll the refill while it serves an active request.
+    let source = source(node, Arc::clone(&hashers), height);
+    assert!(source.refill(height).is_none());
+    let mut filler = source.filler.subscribe();
+    let (requests, receiver) = mpsc::channel(4);
+    let actor = tokio::spawn(source.run(receiver, 50));
     let started = Instant::now();
-    let served =
-        tokio::time::timeout(Duration::from_secs(3), source.serve(&mut None, refilling)).await;
-    eprintln!(
-        "cold refill pending: {refilling}, active work completed: {}, elapsed: {} ms",
-        served.is_ok(),
-        started.elapsed().as_millis()
-    );
-    drop(refill);
-    served.expect("active work must not wait for the cold refill");
-    assert!(!refilling);
-    let work = receive.try_recv().unwrap().unwrap();
+    let reply = requested_active_work(&requests).await;
+    let work = tokio::time::timeout(Duration::from_secs(3), reply)
+        .await
+        .expect("active work must not wait for the cold refill")
+        .unwrap()
+        .unwrap();
     assert_eq!(work.template.height(), height);
     assert_eq!(work.template.transactions, 1);
-    assert!(source.stats.network().work_at.is_some());
+    let active_elapsed = started.elapsed();
+    let published = tokio::time::timeout(Duration::from_secs(2), filler.wait_for(Option::is_some))
+        .await
+        .expect("first active work must schedule a same-Cut empty refill")
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_eq!(published.template.height(), height);
+    assert_eq!(published.template.transactions, 0);
+    assert!(Arc::ptr_eq(&published.hasher, &work.hasher));
+    eprintln!(
+        "cold active work after {active_elapsed:?}; same-Cut filler after {:?}",
+        started.elapsed()
+    );
 
-    assert!(source.pending.is_empty());
-    assert!(source.filler.borrow().is_none());
-    source.finish_refill(source.refill(height).unwrap().await);
-    let filler = source.filler.borrow().clone().unwrap();
-    assert_eq!(filler.template.transactions, 0);
-    assert!(Arc::ptr_eq(&filler.hasher, &work.hasher));
-
+    drop(requests);
+    actor.await.unwrap();
     hashers.close().await.unwrap();
     server.abort();
 }

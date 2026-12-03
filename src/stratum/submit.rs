@@ -43,6 +43,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     pub(super) async fn submit(&mut self, id: Value, job_id: &str, nonce: &str) -> Result<()> {
+        self.prefer_ready_burst_replacement().await?;
         let (checked, retargeted) = self.check(job_id, nonce).await;
         self.finish_single_submit(id, job_id, nonce, checked, retargeted)
             .await
@@ -62,6 +63,9 @@ where
         let mut promoted = false;
         match checked {
             Ok(accepted) => {
+                if accepted.block && self.is_empty_burst_job(accepted.job.id) {
+                    return self.record_empty_burst(id, accepted, retargeted).await;
+                }
                 let template = &accepted.job.work.template;
                 let (refill, armed_for_block) =
                     self.refill_while_recording(&accepted.job, accepted.block, retargeted);

@@ -122,6 +122,7 @@ fn templates_are_checked_before_use() {
     let good = response(&lock(1), [u8::MAX; 32], 10);
     let template = Template::parse(good.clone(), CHAIN, &lock(1)).unwrap();
     assert_eq!(template.transactions, 0);
+    assert!(!template.mempool_empty);
     assert_eq!(template.height(), 9);
     assert_eq!(template.epoch, 0);
     assert_eq!(
@@ -154,13 +155,19 @@ fn templates_are_checked_before_use() {
         Template::parse(window, CHAIN, &lock(1)).unwrap_err(),
         TemplateError::Window
     );
-    let mut busy = good;
+    let mut idle = good;
+    idle.mempool_empty = true;
+    assert!(
+        Template::parse(idle.clone(), CHAIN, &lock(1))
+            .unwrap()
+            .mempool_empty
+    );
+    let mut busy = idle;
     busy.body_hex = format!("01{}00000003", "ab".repeat(48));
     busy.payload_length = 53;
-    assert_eq!(
-        Template::parse(busy, CHAIN, &lock(1)).unwrap().transactions,
-        3
-    );
+    let busy = Template::parse(busy, CHAIN, &lock(1)).unwrap();
+    assert_eq!(busy.transactions, 3);
+    assert!(!busy.mempool_empty);
 }
 
 #[test]

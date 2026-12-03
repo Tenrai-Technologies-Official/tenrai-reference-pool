@@ -30,6 +30,7 @@ fn notice() -> JobNotice {
         network: job.network,
         clean: job.clean,
         single_block: false,
+        block_quota: None,
     }
 }
 

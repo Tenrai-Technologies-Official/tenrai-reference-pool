@@ -163,6 +163,7 @@ impl ClientCodec {
                         network: job.network,
                         clean: job.clean,
                         single_block,
+                        block_quota: None,
                     })));
             }
             Message::SetTarget {

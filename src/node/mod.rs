@@ -177,6 +177,8 @@ struct CutDocument {
 struct TemplateRequest<'a> {
     payout: &'a str,
     max_transactions: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_mempool_empty: bool,
 }
 
 #[derive(Serialize)]
@@ -351,6 +353,7 @@ impl NodeClient {
         let body = serde_json::to_vec(&TemplateRequest {
             payout,
             max_transactions,
+            report_mempool_empty: max_transactions > 0,
         })
         .map_err(|error| NodeError::Answer(error.to_string()))?;
         decode(

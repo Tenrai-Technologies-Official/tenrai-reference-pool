@@ -31,7 +31,9 @@ use tokio::{
     time::{Instant as TokioInstant, MissedTickBehavior, interval, sleep_until, timeout},
 };
 
+mod empty_burst;
 mod standby;
+use empty_burst::{EmptyBurst, wait_for_burst_end};
 use standby::Standby;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,7 +65,8 @@ pub(super) struct Session<'a, S> {
     current_job: Option<Hash384>,
     pending_work: Option<PendingWork>,
     standby: Standby,
-    /// A session can submit one block per empty template.
+    empty_burst_enabled: bool,
+    empty_burst: Option<EmptyBurst>,
     pub(super) spent_empty: Option<Hash384>,
     pub(super) vardiff: Vardiff,
     pub(super) shares: TokenBucket,
@@ -135,6 +138,8 @@ where
             current_job: None,
             pending_work: None,
             standby: Standby::default(),
+            empty_burst_enabled: false,
+            empty_burst: None,
             spent_empty: None,
             vardiff: Vardiff::new(vardiff.clone(), now),
             shares: TokenBucket::per_minute(shares_per_minute, SESSION_SHARE_BURST)
@@ -174,6 +179,7 @@ where
                 },
                 work = next_work(&mut self.pending_work) => self.assign(work).await,
                 work = next_work(&mut self.standby.pending) => self.assign_standby(work).await,
+                _ = wait_for_burst_end(self.empty_burst.as_ref()) => self.finish_empty_burst().await,
                 changed = heights.changed(), if height_updates
                     && self.pending_work.is_none()
                     && self.work.as_ref().is_some_and(|work| work.template.transactions == 0) => {
@@ -259,6 +265,14 @@ where
                     .await
             }
             ClientMessage::SubmitBatch(proofs) => self.submit_batch(proofs).await,
+            ClientMessage::Unknown { id, method }
+                if method == "mining.enable_empty_burst"
+                    && self.ready()
+                    && matches!(&self.wire, Wire::V1(_)) =>
+            {
+                self.empty_burst_enabled = true;
+                self.send(ServerMessage::reply(id, Value::Bool(true))).await
+            }
             ClientMessage::Unknown { id, method } => {
                 tracing::debug!(
                     "{} sent unsupported method {}",
@@ -312,6 +326,7 @@ where
         if matches!(&self.wire, Wire::V1(_)) {
             result["standby_window"] = Value::from(MAX_STANDBY_WINDOW);
             result["standby_batch_v1"] = Value::Bool(true);
+            result["empty_burst_v1"] = Value::Bool(true);
         }
         self.send(ServerMessage::reply(id, result)).await?;
         self.request_work();
@@ -457,7 +472,11 @@ where
             self.request_standby();
             return Ok(());
         }
-        self.issue(&work).await?;
+        if self.defer_idle_replacement(&work) {
+            return Ok(());
+        }
+        self.close_empty_burst();
+        self.issue(&work, true).await?;
         self.work_since = work.fetched;
         self.work = Some(work);
         self.request_standby();
@@ -482,7 +501,7 @@ where
         Ok(())
     }
 
-    async fn issue(&mut self, work: &Arc<Work>) -> Result<()> {
+    async fn issue(&mut self, work: &Arc<Work>, active: bool) -> Result<()> {
         if self.miner.is_none() {
             return Ok(());
         }
@@ -491,7 +510,10 @@ where
         let template = &work.template;
         self.vardiff.set_ceiling(template.network_difficulty());
         let share_target = target_for(u128::from(self.vardiff.difficulty())).max(template.target);
-        let (job, notice) = self.make_job(work, share_target);
+        let (job, mut notice) = self.make_job(work, share_target);
+        if active && self.try_grant_empty_burst(&job) {
+            notice.block_quota = Some(2);
+        }
         self.activate(job);
         self.send(ServerMessage::SetTarget(hex::encode(share_target)))
             .await?;
@@ -515,8 +537,8 @@ where
             registration_height: template.registration_height,
             network: self.hub.network.name().to_owned(),
             clean: true,
-            // Consume the template after this session finds a block.
             single_block: true,
+            block_quota: None,
         };
         let job = Job {
             id,
@@ -546,15 +568,23 @@ where
                 self.vardiff.difficulty()
             );
         }
+        if self.empty_burst_has_block() {
+            return self.finish_empty_burst().await;
+        }
+        self.close_empty_burst();
         if let Some(work) = self.work.clone() {
-            self.issue(&work).await?;
+            self.issue(&work, false).await?;
         }
         Ok(())
     }
 
     /// Close jobs whose body was included in a block.
     pub(super) fn retire(&mut self, template: Hash384) -> bool {
-        self.jobs.retire_template(template);
+        if self.empty_burst_is_template(template) {
+            self.close_empty_burst();
+        } else {
+            self.jobs.retire_template(template);
+        }
         let current = self
             .work
             .as_ref()
@@ -581,7 +611,7 @@ where
         {
             return Ok(());
         }
-        self.issue(&filler).await?;
+        self.issue(&filler, false).await?;
         self.work = Some(filler);
         self.work_since = Instant::now();
         self.request_standby();

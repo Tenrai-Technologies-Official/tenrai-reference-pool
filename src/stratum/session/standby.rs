@@ -89,7 +89,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     pub(super) fn request_standby(&mut self) {
-        if !self.standby.armed
+        if self.empty_burst.is_some()
+            || !self.standby.armed
             || self.pending_work.is_some()
             || self.standby.pending.is_some()
             || self.standby.ready.len() >= self.standby.window
@@ -177,11 +178,11 @@ where
     ) -> Option<FillerUpdates> {
         (block
             && !retargeted
-            && self.standby.batches()
             && self.current_job == Some(job.id)
-            && self.pending_work.is_none()
-            && job.work.template.transactions == 0)
-            .then(|| self.hub.work.filler_updates())
+            && job.work.template.transactions == 0
+            && (self.is_empty_burst_job(job.id)
+                || (self.standby.batches() && self.pending_work.is_none())))
+        .then(|| self.hub.work.filler_updates())
     }
 
     pub(in crate::stratum) async fn record_with_standby<T>(
@@ -208,7 +209,7 @@ where
                     };
                     updates = None;
                     switched = true;
-                    let sent = self.issue(&filler).await;
+                    let sent = self.issue(&filler, false).await;
                     self.work_since = filler.fetched;
                     self.work = Some(filler);
                     sent

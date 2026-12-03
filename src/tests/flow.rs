@@ -62,6 +62,7 @@ struct Chain {
     subscriptions: usize,
     /// Templates that may carry transactions get one, as while a wallet compounds.
     leased: bool,
+    report_idle_mempool: bool,
     duplicate_next_template: bool,
     next_empty_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     empty_templates_before_pause: usize,
@@ -254,11 +255,15 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
     let payout = request["payout"].as_str().unwrap();
     let lock = parse_address(payout, Network::Development).unwrap();
     let max_transactions = request["max_transactions"].as_u64().unwrap_or(0);
-    let (height, issue, leased, pause) = {
+    let (height, issue, leased, idle, pause) = {
         let mut chain = node.chain.lock().unwrap();
         chain.templates += 1;
         let issue = chain.templates - u64::from(std::mem::take(&mut chain.duplicate_next_template));
         let leased = chain.leased && max_transactions > 0;
+        let idle = chain.report_idle_mempool
+            && !chain.leased
+            && max_transactions > 0
+            && request["report_mempool_empty"] == true;
         let pause = if max_transactions == 0 {
             if chain.empty_templates_before_pause == 0 {
                 chain.next_empty_template.take()
@@ -270,7 +275,7 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
             chain.transaction_templates += 1;
             chain.next_transaction_template.take()
         };
-        (chain.height, issue, leased, pause)
+        (chain.height, issue, leased, idle, pause)
     };
     if let Some((requested, release)) = pause {
         let _ = requested.send(());
@@ -281,7 +286,7 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
     } else {
         ("0000000000", Hash384([5; 48]))
     };
-    Json(json!({
+    let mut response = json!({
         "job_id": domain_hash(b"FLOW", &[&issue.to_be_bytes()]).to_hex(),
         "chain_id": CHAIN.to_hex(),
         "pow_algorithm_id": crate::pow::tenq::ALGORITHM_ID,
@@ -296,7 +301,11 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
         "payload_mass": 7,
         "reward_lock": hex::encode(lock),
         "body_hex": body,
-    }))
+    });
+    if idle {
+        response["mempool_empty"] = json!(true);
+    }
+    Json(response)
 }
 
 async fn block_view(State(node): State<FakeNode>, Path(id): Path<String>) -> Response {

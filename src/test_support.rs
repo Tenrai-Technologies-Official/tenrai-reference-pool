@@ -39,6 +39,7 @@ pub fn response(payout: &Lock, target: [u8; 32], registration_height: u64) -> Te
         payload_mass: 7,
         reward_lock: hex::encode(payout),
         body_hex: EMPTY_BODY.into(),
+        mempool_empty: false,
     }
 }
 

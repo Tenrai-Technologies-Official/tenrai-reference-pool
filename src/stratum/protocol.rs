@@ -25,6 +25,8 @@ pub struct JobNotice {
     /// ignore the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_block: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_quota: Option<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -1,0 +1,233 @@
+use super::{Job, Session, TokioInstant, Work};
+use crate::{
+    chain::Hash384,
+    db::accepted::AcceptanceError,
+    stratum::{
+        protocol::{RejectReason, ServerMessage},
+        submit::Accepted,
+    },
+    work::TEMPLATE_LEASE,
+};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::{future::pending, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::sleep_until,
+};
+
+const SECOND_BLOCK_WINDOW: Duration = Duration::from_millis(50);
+
+pub(super) struct EmptyBurst {
+    job: Hash384,
+    template: Hash384,
+    deadline: TokioInstant,
+    first_committed: bool,
+    replacement: Option<Arc<Work>>,
+}
+
+pub(super) async fn wait_for_burst_end(burst: Option<&EmptyBurst>) {
+    match burst {
+        Some(burst) => sleep_until(burst.deadline).await,
+        None => pending().await,
+    }
+}
+
+impl<S> Session<'_, S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    pub(super) fn try_grant_empty_burst(&mut self, job: &Job) -> bool {
+        if !self.empty_burst_enabled || !self.is_current_idle_work(&job.work) {
+            return false;
+        }
+        self.jobs.retire_template(job.work.template.id);
+        self.empty_burst = Some(EmptyBurst {
+            job: job.id,
+            template: job.work.template.id,
+            deadline: TokioInstant::from_std(job.work.fetched + TEMPLATE_LEASE),
+            first_committed: false,
+            replacement: None,
+        });
+        true
+    }
+
+    fn is_current_idle_work(&self, work: &Work) -> bool {
+        work.template.mempool_empty
+            && work.template.transactions == 0
+            && work.template.registration_height == self.hub.registration_height()
+            && work.fetched.elapsed() < TEMPLATE_LEASE
+    }
+
+    pub(super) fn defer_idle_replacement(&mut self, work: &Arc<Work>) -> bool {
+        if !self.is_current_idle_work(work)
+            || self.work.as_ref().is_none_or(|active| {
+                active.template.registration_height != work.template.registration_height
+                    || active.template.work_ref != work.template.work_ref
+                    || active.template.target != work.template.target
+            })
+        {
+            return false;
+        }
+        let Some(burst) = self.empty_burst.as_mut() else {
+            return false;
+        };
+        if !burst.first_committed || TokioInstant::now() >= burst.deadline {
+            return false;
+        }
+        burst.replacement = Some(Arc::clone(work));
+        true
+    }
+
+    pub(super) fn empty_burst_is_template(&self, template: Hash384) -> bool {
+        self.empty_burst
+            .as_ref()
+            .is_some_and(|burst| burst.template == template)
+    }
+
+    pub(in crate::stratum) fn is_empty_burst_job(&self, job: Hash384) -> bool {
+        self.empty_burst
+            .as_ref()
+            .is_some_and(|burst| burst.job == job)
+    }
+
+    pub(super) fn empty_burst_has_block(&self) -> bool {
+        self.empty_burst
+            .as_ref()
+            .is_some_and(|burst| burst.first_committed)
+    }
+
+    pub(super) fn close_empty_burst(&mut self) {
+        if let Some(burst) = self.empty_burst.take() {
+            self.jobs.retire_template(burst.template);
+        }
+    }
+
+    pub(super) async fn finish_empty_burst(&mut self) -> Result<()> {
+        let Some(burst) = self.empty_burst.as_mut() else {
+            return Ok(());
+        };
+        if !burst.first_committed {
+            self.empty_burst = None;
+            self.request_standby();
+            return Ok(());
+        }
+        let replacement = burst.replacement.take();
+        self.close_empty_burst();
+        self.work = None;
+        self.current_job = None;
+        if let Some(work) = replacement.filter(|work| self.is_current_idle_work(work)) {
+            return self.assign(Ok(work)).await;
+        }
+        self.request_work();
+        self.fill().await
+    }
+
+    pub(in crate::stratum) async fn prefer_ready_burst_replacement(&mut self) -> Result<()> {
+        if self.empty_burst_has_block()
+            && let Some((answer, _)) = self.pending_work.as_mut()
+            && let Ok(work) = answer.try_recv()
+        {
+            self.assign(work).await?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::stratum) async fn record_empty_burst(
+        &mut self,
+        id: Value,
+        accepted: Accepted,
+        retargeted: bool,
+    ) -> Result<()> {
+        let Some(key) = self.miner.as_ref().map(|miner| miner.key.clone()) else {
+            return Ok(());
+        };
+        let first = !self.empty_burst_has_block();
+        if !first {
+            self.prefer_ready_burst_replacement().await?;
+        }
+        let fresh = self.burst_is_current(&accepted.job);
+        if !first && !fresh {
+            self.respond_rejected(&key, id, &accepted.job.id.to_hex(), RejectReason::StaleJob)
+                .await?;
+            if self.is_empty_burst_job(accepted.job.id) {
+                self.finish_empty_burst().await?;
+            }
+            return Ok(());
+        }
+        let template = accepted.job.work.template.id;
+        let prefetched = first && fresh && !retargeted && self.request_replacement(template);
+        let updates = self.filler_while_recording(&accepted.job, true, retargeted);
+        let request = self.accepted_work(&accepted, &key);
+        let hub = self.hub;
+        let recorded = hub.record_share(request, accepted.pending);
+        let result = if updates.is_some() {
+            self.record_with_standby(recorded, updates).await?
+        } else {
+            recorded.await
+        };
+        let switched_cut = self.current_job != Some(accepted.job.id);
+        if switched_cut {
+            self.cancel_replacement();
+        }
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(AcceptanceError::Busy) => {
+                if prefetched {
+                    self.cancel_replacement();
+                }
+                if switched_cut {
+                    if first {
+                        self.empty_burst = None;
+                    } else {
+                        self.close_empty_burst();
+                    }
+                    self.request_standby();
+                }
+                let nonce = accepted.header[248..280]
+                    .try_into()
+                    .expect("fixed work header");
+                self.jobs.release(accepted.job.id, nonce);
+                return self
+                    .send(ServerMessage::reject(id, RejectReason::RateLimited))
+                    .await;
+            }
+            Err(AcceptanceError::Unknown(error)) => {
+                bail!("share outcome unknown; reconnect and retry the same proof: {error}");
+            }
+        };
+        self.note_receipt(&receipt);
+        self.hub.stats.protocol_share(self.protocol, None);
+        self.spent_empty = Some(template);
+        self.send(ServerMessage::reply(id, Value::Bool(true)))
+            .await?;
+        if switched_cut {
+            self.close_empty_burst();
+            self.request_standby();
+            return Ok(());
+        }
+        let keep = prefetched && receipt.fresh && self.burst_is_current(&accepted.job);
+        let burst = self
+            .empty_burst
+            .as_mut()
+            .expect("the current burst was checked");
+        burst.first_committed = true;
+        if keep {
+            burst.deadline = burst
+                .deadline
+                .min(TokioInstant::now() + SECOND_BLOCK_WINDOW);
+            Ok(())
+        } else {
+            self.finish_empty_burst().await
+        }
+    }
+
+    fn burst_is_current(&self, job: &Job) -> bool {
+        self.current_job == Some(job.id)
+            && self.is_current_idle_work(&job.work)
+            && self
+                .empty_burst
+                .as_ref()
+                .is_some_and(|burst| burst.job == job.id && TokioInstant::now() < burst.deadline)
+    }
+}
