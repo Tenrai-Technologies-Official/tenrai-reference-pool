@@ -1,6 +1,10 @@
 use super::*;
 use crate::pow::template::preimage;
-use axum::{Json, Router, routing::post};
+use axum::{
+    Json, Router,
+    response::IntoResponse,
+    routing::{get, post},
+};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
@@ -47,6 +51,7 @@ fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
         pending: VecDeque::new(),
         shared: None,
         outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
+        sync_progress: None,
         retry_at: None,
         filler: Filler::default(),
         filler_due: true,
@@ -187,7 +192,7 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
     let mut active = (0..5).map(|_| enqueue(None)).collect::<Vec<_>>();
     let mut probe = None;
     for receiver in active.iter_mut().take(3) {
-        source.serve(&mut probe).await;
+        source.serve(&mut probe, false).await;
         assert_eq!(
             receiver.try_recv().unwrap().unwrap().template.transactions,
             1
@@ -197,7 +202,7 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
             Err(oneshot::error::TryRecvError::Empty)
         ));
     }
-    source.serve(&mut probe).await;
+    source.serve(&mut probe, false).await;
     assert_eq!(
         standby.try_recv().unwrap().unwrap().template.transactions,
         0
@@ -206,7 +211,7 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
         active[3].try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    source.serve(&mut probe).await;
+    source.serve(&mut probe, false).await;
     assert_eq!(
         active[3].try_recv().unwrap().unwrap().template.transactions,
         1
@@ -214,4 +219,224 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
     hashers.close().await.unwrap();
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+fn transaction_document(registration_height: u64) -> Value {
+    let mut value = document(tenq::SPEC_REVISION, registration_height);
+    value["body_hex"] = json!("0000000001ff");
+    value["payload_length"] = json!(6);
+    value
+}
+
+async fn test_server(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap())
+        .parse::<url::Url>()
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (NodeClient::new(url.clone(), url).unwrap(), server)
+}
+
+async fn requested_active_work(
+    requests: &mpsc::Sender<Request>,
+) -> oneshot::Receiver<Result<Arc<Work>, String>> {
+    let (reply, work) = oneshot::channel();
+    requests
+        .send(Request {
+            reply,
+            excluded: [None, None],
+            issued: BTreeSet::new(),
+            standby: None,
+        })
+        .await
+        .unwrap();
+    work
+}
+
+#[tokio::test]
+async fn a_paused_outage_recovers_while_its_periodic_sync_request_is_pending() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let sync_count = Arc::new(AtomicU32::new(0));
+    let sync_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered, waiting) = oneshot::channel();
+    let started = Arc::new(Mutex::new(Some(entered)));
+    let calls = Arc::clone(&sync_count);
+    let gate = Arc::clone(&sync_gate);
+    let fail = Arc::new(AtomicBool::new(true));
+    let router = Router::new()
+        .route(
+            "/v1/node/sync",
+            get(move || {
+                let gate = Arc::clone(&gate);
+                let started = started.lock().unwrap().take();
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if let Some(started) = started {
+                        started.send(()).unwrap();
+                    }
+                    let _permit = gate.acquire().await.unwrap();
+                    Json(
+                        json!({"synced": false, "finalized_height": 5, "peers": 1, "behind_by": 1}),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/mining/templates",
+            post(move || {
+                let failed = fail.swap(false, Ordering::SeqCst);
+                async move {
+                    if failed {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"message": "node is still syncing"})),
+                        )
+                            .into_response();
+                    }
+                    Json(transaction_document(6)).into_response()
+                }
+            }),
+        );
+    let (node, server) = test_server(router).await;
+    let hashers = hashers(TenQMode::Light, || None);
+    hashers.ensure(0).await.unwrap();
+    let mut source = source(node, Arc::clone(&hashers), 5);
+    source.filler_due = false;
+    assert_eq!(
+        source.outage.failed_at(Instant::now() - NODE_PATIENCE),
+        Outage::Brief
+    );
+    let (requests, receiver) = mpsc::channel(4);
+    let actor = tokio::spawn(source.run(receiver, 50));
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let started = Instant::now();
+    let work = tokio::time::timeout(
+        Duration::from_millis(2500),
+        requested_active_work(&requests).await,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let count = sync_count.load(Ordering::SeqCst);
+    sync_gate.add_permits(2);
+    drop(requests);
+    actor.await.unwrap();
+    hashers.close().await.unwrap();
+    server.abort();
+
+    let work = work
+        .expect("active work must recover while node sync is still pending")
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.template.transactions, 1);
+    assert_eq!(count, 1);
+    eprintln!(
+        "active work after outage: {} ms, sync calls while held: {count}",
+        elapsed.as_millis()
+    );
+}
+
+#[tokio::test]
+async fn a_pending_empty_refill_allows_active_work_and_discards_an_old_height() {
+    let node_height = Arc::new(AtomicU64::new(5));
+    let served_height = Arc::clone(&node_height);
+    let (empty, mut empty_requests) = mpsc::unbounded_channel();
+    let (release, paused) = oneshot::channel();
+    let (release_next, paused_next) = oneshot::channel();
+    let empty_gates = Arc::new(Mutex::new(VecDeque::from([paused, paused_next])));
+    let router = Router::new().route(
+        "/v1/mining/templates",
+        post(move |Json(request): Json<Value>| {
+            let height = served_height.load(Ordering::SeqCst);
+            let empty_request = request["max_transactions"].as_u64() == Some(0);
+            let paused = empty_request
+                .then(|| empty_gates.lock().unwrap().pop_front())
+                .flatten();
+            if empty_request {
+                empty.send(height).unwrap();
+            }
+            async move {
+                if let Some(paused) = paused {
+                    let _ = paused.await;
+                }
+                if empty_request {
+                    Json(document(tenq::SPEC_REVISION, height + 1))
+                } else {
+                    Json(transaction_document(height + 1))
+                }
+            }
+        }),
+    );
+    let (node, server) = test_server(router).await;
+    let hashers = hashers(TenQMode::Light, || None);
+    hashers.ensure(0).await.unwrap();
+    let source = source(node, Arc::clone(&hashers), 5);
+    let heights = source.heights.clone();
+    let filler = Arc::clone(&source.filler);
+    let (requests, receiver) = mpsc::channel(4);
+    let actor = tokio::spawn(source.run(receiver, 50));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), empty_requests.recv())
+            .await
+            .unwrap(),
+        Some(5)
+    );
+
+    let started = Instant::now();
+    let work = tokio::time::timeout(
+        Duration::from_secs(1),
+        requested_active_work(&requests).await,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    node_height.store(6, Ordering::SeqCst);
+    heights.send(6).unwrap();
+    assert!(matches!(
+        empty_requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), empty_requests.recv())
+            .await
+            .unwrap(),
+        Some(6)
+    );
+    let stale_published = filler.lock().unwrap().is_some();
+    heights.send(6).unwrap();
+    release_next.send(()).unwrap();
+    let new_filler = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(current) = filler.lock().unwrap().as_ref() {
+                return current.template.height();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let another_refill = tokio::time::timeout(Duration::from_millis(100), empty_requests.recv())
+        .await
+        .is_ok();
+    drop(requests);
+    actor.await.unwrap();
+    hashers.close().await.unwrap();
+    server.abort();
+
+    let work = work
+        .expect("active work must arrive while the empty refill is still pending")
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.template.transactions, 1);
+    assert!(!stale_published);
+    assert_eq!(new_filler, 6);
+    assert!(!another_refill);
+    eprintln!("active work with refill held: {} ms", elapsed.as_millis());
 }

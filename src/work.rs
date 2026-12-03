@@ -50,6 +50,7 @@ pub struct Work {
 
 type Reply = oneshot::Sender<Result<Arc<Work>, String>>;
 type LeaseProbe = BoxFuture<'static, (Request, Option<Arc<Work>>)>;
+type EmptyRefill = BoxFuture<'static, Result<Option<Arc<Work>>>>;
 
 type SyncCheck = BoxFuture<'static, (Result<NodeInfo, NodeError>, Result<SyncStatus, NodeError>)>;
 
@@ -155,6 +156,7 @@ impl WorkSource {
             pending: VecDeque::new(),
             shared: None,
             outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
+            sync_progress: None,
             retry_at: None,
             filler: Arc::clone(&filler),
             filler_due: true,
@@ -259,6 +261,7 @@ struct Source {
     pending: VecDeque<Request>,
     shared: Option<SharedEmpty>,
     outage: NodeOutage,
+    sync_progress: Option<(Instant, String)>,
     retry_at: Option<Instant>,
     filler: Filler,
     filler_due: bool,
@@ -275,6 +278,8 @@ impl Source {
         sync.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heights = self.heights.subscribe();
         let mut probe = None;
+        let mut refill = None;
+        let mut last_refill_height = None;
         let mut sync_check: Option<SyncCheck> = None;
         loop {
             tokio::select! {
@@ -293,15 +298,26 @@ impl Source {
                 }
                 _ = ticker.tick(), if !self.pending.is_empty() || self.filler_due => {
                     if !self.pending.is_empty() {
-                        self.serve(&mut probe).await;
+                        self.serve(&mut probe, refill.is_some()).await;
                     }
-                    if self.filler_due {
-                        self.refill().await;
+                    if self.filler_due && refill.is_none() && probe.is_none() {
+                        self.filler_due = false;
+                        let height = *self.heights.borrow();
+                        if last_refill_height != Some(height) {
+                            refill = self.refill(height);
+                            if refill.is_some() {
+                                last_refill_height = Some(height);
+                            }
+                        }
                     }
                 }
                 (request, work) = next_result(&mut probe) => {
                     probe = None;
                     self.finish_probe(request, work);
+                }
+                result = next_result(&mut refill) => {
+                    refill = None;
+                    self.finish_refill(result);
                 }
                 _ = sync.tick(), if sync_check.is_none() => {
                     let node = self.node.clone();
@@ -333,7 +349,7 @@ impl Source {
         }
     }
 
-    async fn serve(&mut self, probe: &mut Option<LeaseProbe>) {
+    async fn serve(&mut self, probe: &mut Option<LeaseProbe>, refilling: bool) {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
@@ -350,16 +366,21 @@ impl Source {
         }
         let active = self.pending.iter().any(|request| request.standby.is_none());
         let standby = self.pending.iter().any(|request| request.standby.is_some());
+        let optional_pending = refilling || probe.is_some();
+        if !active && optional_pending {
+            return;
+        }
         if !standby {
             self.active_leases_since_empty = 0;
         }
-        let reserve_for_standby =
-            active && standby && self.active_leases_since_empty >= MAX_ACTIVE_LEASES_BEFORE_STANDBY;
+        let reserve_for_standby = active
+            && standby
+            && !optional_pending
+            && self.active_leases_since_empty >= MAX_ACTIVE_LEASES_BEFORE_STANDBY;
         let request_transactions = active && !reserve_for_standby;
         if !active
             && !self.filler_due
             && self.retry_at.is_none()
-            && probe.is_none()
             && let Some(started) = self.probe(height)
         {
             *probe = Some(started);
@@ -429,12 +450,12 @@ impl Source {
                     }
                     Outage::Paused => {
                         self.shared = None;
-                        tracing::warn!("no new work for miners: {}", self.why(&error).await);
+                        tracing::warn!("no new work for miners: {}", self.why(&error));
                     }
                     Outage::Lasting(failed) => tracing::info!(
                         "still no new work for miners after {}: {}",
                         waited(failed),
-                        self.why(&error).await
+                        self.why(&error)
                     ),
                 }
             }
@@ -505,7 +526,7 @@ impl Source {
         }
     }
 
-    async fn why(&self, error: &anyhow::Error) -> String {
+    fn why(&self, error: &anyhow::Error) -> String {
         let reason = match error.downcast_ref::<NodeError>() {
             Some(NodeError::Status { message, .. }) => message.clone(),
             Some(NodeError::Transport(_)) => {
@@ -513,20 +534,61 @@ impl Source {
             }
             _ => format!("{error:#}"),
         };
-        match self.node.sync().await {
-            Ok(status) if !status.synced => format!("{reason} ({})", progress(&status)),
-            _ => reason,
+        if let Some((observed, progress)) = &self.sync_progress
+            && observed.elapsed() < 2 * SYNC_CHECK
+        {
+            return format!("{reason} ({progress})");
         }
+        reason
     }
 
     /// Fetch one empty template per height while leasing transaction templates.
-    async fn refill(&mut self) {
-        self.filler_due = false;
-        if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return;
+    fn refill(&self, height: u64) -> Option<EmptyRefill> {
+        if self.outage.is_paused() || self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return None;
         }
-        match self.fetch(0).await {
-            Ok(work) => self.keep_filler(&work),
+        let node = self.node.clone();
+        let payout = self.payout.clone();
+        let chain = self.chain_id;
+        let hashers = Arc::clone(&self.hashers);
+        let heights = self.heights.subscribe();
+        Some(Box::pin(async move {
+            tokio::time::timeout(TEMPLATE_LEASE, async {
+                let fetched = Instant::now();
+                let template = fetch_template(&node, &payout, chain, 0).await?;
+                if template.height() != height || *heights.borrow() != height {
+                    return Ok(None);
+                }
+                let hasher = hashers.ensure(template.epoch).await?;
+                Ok(Some(Arc::new(Work {
+                    template,
+                    hasher,
+                    fetched,
+                })))
+            })
+            .await?
+        }))
+    }
+
+    fn finish_refill(&self, result: Result<Option<Arc<Work>>>) {
+        match result {
+            Ok(Some(work))
+                if !self.outage.is_paused()
+                    && work.template.height() == *self.heights.borrow()
+                    && work.fetched.elapsed() < TEMPLATE_LEASE =>
+            {
+                if let Ok(mut filler) = self.filler.lock()
+                    && filler
+                        .as_ref()
+                        .is_none_or(|current| current.fetched <= work.fetched)
+                {
+                    let height = work.template.height();
+                    *filler = Some(work);
+                    drop(filler);
+                    self.hashers.advance(height);
+                }
+            }
+            Ok(_) => {}
             Err(error) => tracing::debug!("no empty template: {error:#}"),
         }
     }
@@ -542,15 +604,8 @@ impl Source {
     }
 
     async fn fetch(&self, max_transactions: usize) -> Result<Arc<Work>> {
-        let response = self
-            .node
-            .template(&self.payout.0, max_transactions)
-            .await
-            .context("template request failed")?;
-        let template = Template::parse(response, self.chain_id, &self.payout.1)?;
-        if template.transactions as usize > max_transactions {
-            return Err(anyhow!("node returned more transactions than requested"));
-        }
+        let template =
+            fetch_template(&self.node, &self.payout, self.chain_id, max_transactions).await?;
         let hasher = self.hashers.ensure(template.epoch).await?;
         self.hashers.advance(template.height());
         tracing::debug!(
@@ -567,10 +622,11 @@ impl Source {
 
     /// Refresh sync status for the public statistics.
     fn finish_sync(
-        &self,
+        &mut self,
         info: Result<NodeInfo, NodeError>,
         status: Result<SyncStatus, NodeError>,
     ) {
+        self.sync_progress = None;
         match (info, status) {
             (Ok(info), Ok(status)) if info.chain_id == self.chain_id.to_hex() => {
                 let height = status.finalized_height.min(info.finalized.height);
@@ -579,6 +635,9 @@ impl Source {
                     network.synced = status.synced;
                     network.peers = status.peers;
                 });
+                if !status.synced {
+                    self.sync_progress = Some((Instant::now(), progress(&status)));
+                }
             }
             (Ok(_), Ok(_)) => {
                 tracing::debug!("the work source now serves another chain; height is unchanged");
@@ -590,6 +649,23 @@ impl Source {
             }
         }
     }
+}
+
+async fn fetch_template(
+    node: &NodeClient,
+    payout: &(String, Lock),
+    chain: Hash384,
+    max_transactions: usize,
+) -> Result<Template> {
+    let response = node
+        .template(&payout.0, max_transactions)
+        .await
+        .context("template request failed")?;
+    let template = Template::parse(response, chain, &payout.1)?;
+    if template.transactions as usize > max_transactions {
+        return Err(anyhow!("node returned more transactions than requested"));
+    }
+    Ok(template)
 }
 
 fn progress(status: &SyncStatus) -> String {
