@@ -154,6 +154,9 @@ where
         let mut last_inbound = opened;
         let mut ticked = Instant::now();
         let mut shutdown = self.hub.shutdown.clone();
+        let mut heights = self.hub.heights.clone();
+        drop(heights.borrow_and_update());
+        let mut height_updates = true;
         loop {
             let deadline = if self.ready() {
                 last_inbound + self.hub.config.idle_timeout
@@ -171,6 +174,16 @@ where
                 },
                 work = next_work(&mut self.pending_work) => self.assign(work).await,
                 work = next_work(&mut self.standby.pending) => self.assign_standby(work).await,
+                changed = heights.changed(), if height_updates
+                    && self.pending_work.is_none()
+                    && self.work.as_ref().is_some_and(|work| work.template.transactions == 0) => {
+                    if changed.is_ok() {
+                        self.request_work();
+                    } else {
+                        height_updates = false;
+                    }
+                    Ok(())
+                }
                 _ = tick.tick() => {
                     // Drain queued lines after a delayed timer tick.
                     let now = Instant::now();

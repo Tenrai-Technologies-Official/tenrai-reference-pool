@@ -375,6 +375,60 @@ async fn an_active_request_checks_for_transactions_after_an_empty_standby() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_session_refreshes_work_when_the_verified_cut_advances() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    until("the event stream", async || {
+        (rig.node.subscriptions() > 0).then_some(())
+    })
+    .await;
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(7))).await;
+    let first = client.job.clone().unwrap();
+    let previous_height = first["registration_height"].as_u64().unwrap();
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+
+    let started = Instant::now();
+    rig.node.cut(&[]);
+    let replacement = loop {
+        let notice = client.read().await;
+        if notice["method"] == "mining.notify"
+            && notice["params"]["registration_height"] == previous_height + 1
+        {
+            break notice["params"].clone();
+        }
+    };
+    let elapsed = started.elapsed();
+    assert_ne!(replacement["job_id"], first["job_id"]);
+
+    let (nonce, block) = client.block_proof(&first, 0);
+    let proof = json!(["rig", first["job_id"], hex::encode(nonce)]);
+    assert_eq!(
+        client.call("mining.submit", proof.clone()).await["result"],
+        true
+    );
+    assert_eq!(client.call("mining.submit", proof).await["result"], true);
+    until("the previous job's candidate", async || {
+        rig.node.candidates().contains(&block).then_some(())
+    })
+    .await;
+    let connection = crate::db::connect(&rig.database, true).unwrap();
+    let accepted: u64 = connection
+        .query_row("SELECT COUNT(*) FROM shares", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(accepted, 1);
+    drop(connection);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+
+    eprintln!("quiet Stratum session received the new Cut job after {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(450));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pending_sync_check_does_not_delay_new_work() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);
