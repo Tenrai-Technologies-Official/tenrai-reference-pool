@@ -366,6 +366,9 @@ impl Source {
             Some(shared)
                 if shared.height == height
                     && (shared.requested_transactions || request.standby.is_some())
+                    && request.standby.is_none_or(|standby| {
+                        !standby.with_transactions || standby.prefer_transactions
+                    })
                     && shared.work.fetched.elapsed() < TEMPLATE_LEASE
                     && request.accepts(&shared.work, shared.requested_transactions) =>
             {

@@ -268,6 +268,63 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn cached_empty_work_does_not_skip_a_transaction_standby_probe() {
+    let height = 5;
+    let router = Router::new().route(
+        "/v1/mining/templates",
+        post(move |Json(request): Json<Value>| async move {
+            let mut answer = document(tenq::SPEC_REVISION, height + 1);
+            if request["max_transactions"].as_u64().unwrap() > 0 {
+                answer = transaction_document(height + 1);
+                answer["job_id"] = json!(Hash384([17; 48]).to_hex());
+            }
+            Json(answer)
+        }),
+    );
+    let (node, server) = test_server(router).await;
+    let hashers = hashers(TenQMode::Light, || None);
+    hashers.ensure(0).await.unwrap();
+    let mut source = source(node, Arc::clone(&hashers), height);
+    let after = Instant::now();
+    let work = source.fetch(0).await.unwrap();
+    let standby = StandbyRequest {
+        work_ref: work.template.work_ref,
+        height,
+        after,
+        epoch: work.template.epoch,
+        target: work.template.target,
+        with_transactions: true,
+        prefer_transactions: false,
+    };
+    source.finish_fetch(
+        FetchSelection {
+            request_transactions: false,
+            reserve_for_standby: false,
+            standby: false,
+        },
+        Ok(work),
+    );
+    let (reply, mut receive) = oneshot::channel();
+    source.take(Request {
+        reply,
+        excluded: [None, None],
+        issued: BTreeSet::new(),
+        standby: Some(standby),
+    });
+    assert!(matches!(
+        receive.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let mut probe = None;
+    assert!(source.serve(&mut probe, false).is_none());
+    let (request, work) = probe.unwrap().await;
+    source.finish_probe(request, work);
+    assert_eq!(receive.await.unwrap().unwrap().template.transactions, 1);
+    hashers.close().await.unwrap();
+    server.abort();
+}
+
 fn transaction_document(registration_height: u64) -> Value {
     let mut value = document(tenq::SPEC_REVISION, registration_height);
     value["body_hex"] = json!("0000000001ff");

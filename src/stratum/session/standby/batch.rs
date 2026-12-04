@@ -167,7 +167,6 @@ where
     fn batch_successor(&self, next: &PreparedJob, parent: Hash384, job_id: &str) -> bool {
         next.replaces == parent
             && Hash384::from_hex(job_id) == Some(next.job.id)
-            && next.job.work.template.transactions == 0
             && self.standby_usable(&next.job.work)
     }
 

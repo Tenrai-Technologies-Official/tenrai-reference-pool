@@ -310,7 +310,7 @@ where
         let offer = ServerMessage::Standby {
             replaces: prepared.replaces.to_hex(),
             job: prepared.notice.clone(),
-            batchable: self.standby.batch && !burst && prepared.job.work.template.transactions == 0,
+            batchable: self.standby.batch && !burst,
         };
         self.standby.ready.push_back(prepared);
         self.send(offer).await?;

@@ -182,6 +182,86 @@ async fn a_durable_native_winner_gets_one_exclusive_leased_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_standby_and_its_parent_are_durable_before_the_batch_reply() {
+    let rig = rig().await;
+    rig.node.chain.lock().unwrap().leased = true;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+    let mut offers = client.submit_block().await.into_iter();
+    let (active, offer) = loop {
+        let frame = match offers.next() {
+            Some(frame) => frame,
+            None => client.read().await,
+        };
+        let active = client.job.as_ref().unwrap();
+        if frame["method"] == "mining.standby" && frame["params"]["replaces"] == active["job_id"] {
+            break (active.clone(), frame);
+        }
+    };
+    let next = &offer["params"]["job"];
+    assert_eq!(next["registration_height"], active["registration_height"]);
+    assert!(is_leased(&active) && is_leased(next));
+    assert_eq!(offer["params"]["batchable"], true);
+
+    let (first_nonce, first) = client.block_proof(&active, 10);
+    let (next_nonce, second) = client.block_proof(next, 20);
+    assert_ne!(first, second);
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let batch = json!({"id": 6951, "method": "mining.submit_batch", "params": [
+        [6951, active["job_id"], hex::encode(first_nonce)],
+        [6952, next["job_id"], hex::encode(next_nonce)]
+    ]});
+    client
+        .writer
+        .write_all((batch.to_string() + "\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
+            .await
+            .is_err()
+    );
+    assert!(!rig.node.candidates().contains(&first));
+    assert!(!rig.node.candidates().contains(&second));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    for id in [6951, 6952] {
+        loop {
+            let frame = client.read().await;
+            if frame["id"] == id {
+                assert_eq!(frame["result"], true, "{frame}");
+                break;
+            }
+        }
+        let database = crate::db::connect(&rig.database, true).unwrap();
+        let durable: u64 = database
+            .query_row(
+                "SELECT COUNT(*) FROM blocks WHERE hash IN (?1, ?2)",
+                rusqlite::params![first.to_hex(), second.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(durable, 2);
+    }
+    until("both transaction blocks reach the node", async || {
+        let candidates = rig.node.candidates();
+        [first, second]
+            .iter()
+            .all(|block| candidates.contains(block))
+            .then_some(())
+    })
+    .await;
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_optional_template_keeps_normal_jobs_and_the_empty_window_available() {
     let mut rig = rig().await;
     let origin = "https://miner.example";
