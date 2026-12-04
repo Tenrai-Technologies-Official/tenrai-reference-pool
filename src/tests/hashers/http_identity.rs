@@ -53,6 +53,7 @@ fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
         outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
         sync_progress: None,
         retry_at: None,
+        short_retries: 0,
         filler: watch::channel(None).0,
         filler_due: true,
         optional_leases: OptionalLeases::default(),

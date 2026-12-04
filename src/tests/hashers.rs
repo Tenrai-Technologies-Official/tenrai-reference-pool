@@ -7,7 +7,7 @@ use crate::{
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
-fn a_busy_template_request_gets_only_one_short_retry() {
+fn busy_template_retry_burst_is_bounded() {
     let status = |status, message: &str| NodeError::Status {
         status,
         message: message.into(),
@@ -25,13 +25,20 @@ fn a_busy_template_request_gets_only_one_short_retry() {
         "the node is busy; retry shortly",
     )
     .into();
-    assert_eq!(
-        template_retry_delay(&busy, false),
-        Duration::from_millis(100)
-    );
-    assert_eq!(template_retry_delay(&busy, true), NODE_RETRY);
-    assert_eq!(template_retry_delay(&unavailable, false), NODE_RETRY);
-    assert_eq!(template_retry_delay(&throttled, false), NODE_RETRY);
+    let mut retries = 0;
+    for millis in [100, 200, 300] {
+        assert_eq!(
+            template_retry_delay(&busy, &mut retries),
+            Duration::from_millis(millis)
+        );
+    }
+    assert_eq!(template_retry_delay(&busy, &mut retries), NODE_RETRY);
+
+    for error in [&unavailable, &throttled] {
+        let mut retries = 0;
+        assert_eq!(template_retry_delay(error, &mut retries), NODE_RETRY);
+        assert_eq!(template_retry_delay(&busy, &mut retries), NODE_RETRY);
+    }
 }
 
 #[test]

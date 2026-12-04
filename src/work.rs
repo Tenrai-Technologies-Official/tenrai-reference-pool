@@ -30,6 +30,7 @@ const REQUEST_QUEUE: usize = 8_192;
 const SYNC_CHECK: Duration = Duration::from_secs(5);
 const NODE_RETRY: Duration = Duration::from_secs(1);
 const NODE_BUSY_RETRY: Duration = Duration::from_millis(100);
+const MAX_SHORT_TEMPLATE_RETRIES: u8 = 3;
 /// Start the next epoch's dataset this many heights in advance.
 const PREFETCH_HEIGHTS: u64 = 1_024;
 /// Retain the previous epoch for this many heights.
@@ -176,6 +177,7 @@ impl WorkSource {
             outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
             sync_progress: None,
             retry_at: None,
+            short_retries: 0,
             filler: filler.clone(),
             filler_due: true,
             optional_leases: OptionalLeases::default(),
@@ -288,6 +290,7 @@ struct Source {
     outage: NodeOutage,
     sync_progress: Option<(Instant, String)>,
     retry_at: Option<Instant>,
+    short_retries: u8,
     filler: Filler,
     filler_due: bool,
     optional_leases: OptionalLeases,
@@ -450,6 +453,7 @@ impl Source {
                     return;
                 }
                 self.retry_at = None;
+                self.short_retries = 0;
                 if let Some(failed) = self.outage.recovered() {
                     tracing::info!("miners get new work again after {}", waited(failed));
                 }
@@ -505,7 +509,7 @@ impl Source {
                 }
             }
             Err(error) => {
-                let retry = template_retry_delay(&error, self.retry_at.is_some());
+                let retry = template_retry_delay(&error, &mut self.short_retries);
                 self.retry_at = Some(Instant::now() + retry);
                 match self.outage.failed() {
                     Outage::Brief | Outage::Quiet => {
@@ -789,16 +793,18 @@ fn progress(status: &SyncStatus) -> String {
     )
 }
 
-fn template_retry_delay(error: &anyhow::Error, already_retrying: bool) -> Duration {
-    if !already_retrying
+fn template_retry_delay(error: &anyhow::Error, short_retries: &mut u8) -> Duration {
+    if *short_retries < MAX_SHORT_TEMPLATE_RETRIES
         && matches!(
             error.downcast_ref::<NodeError>(),
             Some(NodeError::Status { status: StatusCode::SERVICE_UNAVAILABLE, message })
                 if message == "the node is busy; retry shortly"
         )
     {
-        NODE_BUSY_RETRY
+        *short_retries += 1;
+        NODE_BUSY_RETRY * u32::from(*short_retries)
     } else {
+        *short_retries = MAX_SHORT_TEMPLATE_RETRIES;
         NODE_RETRY
     }
 }
