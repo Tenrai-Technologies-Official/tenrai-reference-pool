@@ -115,15 +115,20 @@ async fn opted_in_idle_job_credits_only_two_nonce_distinct_blocks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consumed_idle_burst_offers_same_cut_standby_during_the_second_commit() {
-    check_idle_burst_standby(true).await;
+    check_idle_burst_standby(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_idle_block_offers_same_cut_standby_before_the_second_proof() {
-    check_idle_burst_standby(false).await;
+    check_idle_burst_standby(false, false).await;
 }
 
-async fn check_idle_burst_standby(submit_second: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_burst_offers_a_replacement_delivered_during_the_second_commit() {
+    check_idle_burst_standby(true, true).await;
+}
+
+async fn check_idle_burst_standby(submit_second: bool, late: bool) {
     let rig = rig().await;
     rig.node.chain.lock().unwrap().report_idle_mempool = true;
     let (stop, pool) = start(&rig.config);
@@ -160,21 +165,27 @@ async fn check_idle_burst_standby(submit_second: bool) {
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let first_id = client.send("mining.submit", first.clone()).await;
     tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
-    let prefetched_since = crate::db::now_millis();
-    release.send(()).unwrap();
     let http = crate::tls::http_client(Duration::from_secs(2)).unwrap();
     let metrics = format!("http://{}/metrics", rig.config.web.unwrap());
-    until("the same-cut replacement", async || {
-        let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
-        let age = text
-            .lines()
-            .find_map(|line| line.strip_prefix("tenrai_pool_job_age_seconds "))?
-            .parse::<f64>()
-            .ok()?;
-        (crate::db::now_millis().saturating_sub((age * 1_000.0).round() as u64) >= prefetched_since)
-            .then_some(())
-    })
-    .await;
+    let release = if late {
+        Some(release)
+    } else {
+        let prefetched_since = crate::db::now_millis();
+        release.send(()).unwrap();
+        until("the same-cut replacement", async || {
+            let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+            let age = text
+                .lines()
+                .find_map(|line| line.strip_prefix("tenrai_pool_job_age_seconds "))?
+                .parse::<f64>()
+                .ok()?;
+            (crate::db::now_millis().saturating_sub((age * 1_000.0).round() as u64)
+                >= prefetched_since)
+                .then_some(())
+        })
+        .await;
+        None
+    };
     lock.execute_batch("COMMIT").unwrap();
     loop {
         let frame = client.read().await;
@@ -233,6 +244,16 @@ async fn check_idle_burst_standby(submit_second: bool) {
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let templates = rig.node.templates();
     let second_id = client.send("mining.submit", second.clone()).await;
+    if let Some(release) = release {
+        until("the second block held by the writer", async || {
+            let text = http.get(&metrics).send().await.ok()?.text().await.ok()?;
+            text.lines()
+                .any(|line| line == "tenrai_pool_test_acceptance_writes_in_flight 1")
+                .then_some(())
+        })
+        .await;
+        release.send(()).unwrap();
+    }
     let started = Instant::now();
     let offer = tokio::time::timeout(Duration::from_millis(450), async {
         loop {

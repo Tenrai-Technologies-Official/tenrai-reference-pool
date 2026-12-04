@@ -96,6 +96,11 @@ impl Writer {
     > {
         self.pending.claim(job, nonce)
     }
+    #[cfg(test)]
+    pub(crate) fn acceptance_writes_in_flight(&self) -> usize {
+        crate::db::accepted::MAX_ACCEPTING - self.accepting.available_permits()
+    }
+
     pub fn pending_work(&self) -> usize {
         self.pending.len()
     }

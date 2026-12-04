@@ -26,6 +26,11 @@ pub(super) struct Standby {
     pub(super) issued: BTreeSet<Hash384>,
 }
 
+pub(in crate::stratum) enum BurstStandby {
+    Ready(Arc<Work>),
+    PendingReplacement,
+}
+
 struct PreparedJob {
     replaces: Hash384,
     job: Job,
@@ -193,9 +198,14 @@ where
         &mut self,
         recorded: impl Future<Output = Result<T, AcceptanceError>>,
         mut updates: Option<FillerUpdates>,
-        mut ready: Option<Arc<Work>>,
+        burst: Option<BurstStandby>,
     ) -> Result<Result<T, AcceptanceError>> {
         tokio::pin!(recorded);
+        let mut poll_replacement = matches!(burst, Some(BurstStandby::PendingReplacement));
+        let mut ready = match burst {
+            Some(BurstStandby::Ready(work)) => Some(work),
+            _ => None,
+        };
         let mut switched = false;
         let receipt = loop {
             let sent = tokio::select! {
@@ -203,6 +213,10 @@ where
                 receipt = &mut recorded => break receipt,
                 Some(work) = async { ready.take() }, if ready.is_some() => {
                     self.assign_standby(Ok(work)).await
+                }
+                work = next_work(&mut self.pending_work), if poll_replacement && !switched => {
+                    poll_replacement = false;
+                    self.offer_late_burst_replacement(work).await
                 }
                 work = next_work(&mut self.standby.pending), if self.standby.pending.is_some() => {
                     self.assign_standby(work).await
@@ -233,6 +247,33 @@ where
             self.request_standby();
         }
         Ok(receipt)
+    }
+
+    async fn offer_late_burst_replacement(
+        &mut self,
+        work: Result<Arc<Work>, String>,
+    ) -> Result<()> {
+        let (_, deadline) = self
+            .pending_work
+            .take()
+            .expect("polled a replacement request");
+        if work.as_ref().is_ok_and(|work| {
+            self.is_current_idle_work(work)
+                && self.standby.issued.len() < MAX_TEMPLATES
+                && !self.standby.has_prepared()
+                && self.standby_eligible(work)
+                && self
+                    .work
+                    .as_ref()
+                    .is_some_and(|active| work.fetched > active.fetched)
+        }) {
+            return self.assign_standby(work).await;
+        }
+        // The ordinary work handler still owns newer cuts, leased work and fetch errors.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let _ = reply.send(work);
+        self.pending_work = Some((answer, deadline));
+        Ok(())
     }
 
     fn next_cut_filler(&self) -> Option<Arc<Work>> {

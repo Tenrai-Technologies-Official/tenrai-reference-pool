@@ -1,4 +1,4 @@
-use super::{Job, Session, TokioInstant, Work};
+use super::{Job, Session, TokioInstant, Work, standby::BurstStandby};
 use crate::{
     chain::Hash384,
     db::accepted::AcceptanceError,
@@ -52,7 +52,7 @@ where
         true
     }
 
-    fn is_current_idle_work(&self, work: &Work) -> bool {
+    pub(super) fn is_current_idle_work(&self, work: &Work) -> bool {
         work.template.mempool_empty
             && work.template.transactions == 0
             && work.template.registration_height == self.hub.registration_height()
@@ -185,7 +185,17 @@ where
             .filter(|_| {
                 !first && !retargeted && self.standby.batches() && !self.standby.has_prepared()
             })
-            .and_then(|burst| burst.replacement.clone());
+            .and_then(|burst| {
+                burst
+                    .replacement
+                    .clone()
+                    .map(BurstStandby::Ready)
+                    .or_else(|| {
+                        self.pending_work
+                            .as_ref()
+                            .map(|_| BurstStandby::PendingReplacement)
+                    })
+            });
         let updates = self.filler_while_recording(&accepted.job, true, retargeted);
         let request = self.accepted_work(&accepted, &key);
         let hub = self.hub;

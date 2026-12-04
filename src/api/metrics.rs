@@ -262,6 +262,13 @@ pub async fn serve(State(api): State<Api>) -> Response {
         "Proof checks or accepted writes still owned by physical work",
         hub.writer.pending_work() as f64,
     );
+    #[cfg(test)]
+    gauge(
+        &mut out,
+        "tenrai_pool_test_acceptance_writes_in_flight",
+        "Accepted-work writes awaiting a durable receipt",
+        hub.writer.acceptance_writes_in_flight() as f64,
+    );
     gauge(
         &mut out,
         "tenrai_pool_receipt_replays_in_flight",
