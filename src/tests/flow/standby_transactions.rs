@@ -182,7 +182,7 @@ async fn a_durable_native_winner_gets_one_exclusive_leased_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_transaction_standby_and_its_parent_are_durable_before_the_batch_reply() {
+async fn transaction_standby_keeps_two_successors_durable_before_the_batch_reply() {
     let rig = rig().await;
     rig.node.chain.lock().unwrap().leased = true;
     let (stop, pool) = start(&rig.config);
@@ -208,14 +208,26 @@ async fn a_transaction_standby_and_its_parent_are_durable_before_the_batch_reply
     assert!(is_leased(&active) && is_leased(next));
     assert_eq!(offer["params"]["batchable"], true);
 
+    let tail_offer = client.read().await;
+    assert_eq!(tail_offer["method"], "mining.standby");
+    assert_eq!(tail_offer["params"]["replaces"], next["job_id"]);
+    assert_eq!(tail_offer["params"]["batchable"], true);
+    let tail = &tail_offer["params"]["job"];
+    assert!(is_leased(tail));
+    assert_eq!(tail["registration_height"], active["registration_height"]);
+
     let (first_nonce, first) = client.block_proof(&active, 10);
     let (next_nonce, second) = client.block_proof(next, 20);
+    let (tail_nonce, third) = client.block_proof(tail, 30);
     assert_ne!(first, second);
+    assert_ne!(second, third);
+    assert_ne!(first, third);
     let lock = crate::db::connect(&rig.database, false).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let batch = json!({"id": 6951, "method": "mining.submit_batch", "params": [
         [6951, active["job_id"], hex::encode(first_nonce)],
-        [6952, next["job_id"], hex::encode(next_nonce)]
+        [6952, next["job_id"], hex::encode(next_nonce)],
+        [6953, tail["job_id"], hex::encode(tail_nonce)]
     ]});
     client
         .writer
@@ -229,9 +241,10 @@ async fn a_transaction_standby_and_its_parent_are_durable_before_the_batch_reply
     );
     assert!(!rig.node.candidates().contains(&first));
     assert!(!rig.node.candidates().contains(&second));
+    assert!(!rig.node.candidates().contains(&third));
     lock.execute_batch("COMMIT").unwrap();
     drop(lock);
-    for id in [6951, 6952] {
+    for id in [6951, 6952, 6953] {
         loop {
             let frame = client.read().await;
             if frame["id"] == id {
@@ -242,16 +255,16 @@ async fn a_transaction_standby_and_its_parent_are_durable_before_the_batch_reply
         let database = crate::db::connect(&rig.database, true).unwrap();
         let durable: u64 = database
             .query_row(
-                "SELECT COUNT(*) FROM blocks WHERE hash IN (?1, ?2)",
-                rusqlite::params![first.to_hex(), second.to_hex()],
+                "SELECT COUNT(*) FROM blocks WHERE hash IN (?1, ?2, ?3)",
+                rusqlite::params![first.to_hex(), second.to_hex(), third.to_hex()],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(durable, 2);
+        assert_eq!(durable, 3);
     }
-    until("both transaction blocks reach the node", async || {
+    until("the transaction blocks reach the node", async || {
         let candidates = rig.node.candidates();
-        [first, second]
+        [first, second, third]
             .iter()
             .all(|block| candidates.contains(block))
             .then_some(())
