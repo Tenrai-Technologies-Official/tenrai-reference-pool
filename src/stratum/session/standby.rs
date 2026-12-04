@@ -119,12 +119,14 @@ where
         if tail.template.registration_height != self.hub.registration_height() {
             return;
         }
-        let with_transactions = self.standby.transaction_candidate
+        let probe_transactions = self.standby.transaction_candidate
             && self.standby.ready.len() >= 2
             && self
                 .work
                 .as_ref()
                 .is_some_and(|work| work.template.transactions == 0);
+        let with_transactions = self.transaction_standby_enabled()
+            && (tail.template.transactions > 0 || probe_transactions);
         if let Some(answer) = self.hub.work.request_standby(
             tail,
             self.spent_empty,

@@ -220,6 +220,7 @@ async fn continuous_transaction_requests_leave_a_slot_for_standby() {
         epoch: 0,
         target: [0xff; 32],
         with_transactions: false,
+        prefer_transactions: false,
     };
     let mut enqueue = |standby: Option<StandbyRequest>| {
         let (reply, receive) = oneshot::channel();

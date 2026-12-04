@@ -1017,6 +1017,61 @@ async fn failed_predecessor_commit_does_not_admit_standby() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_pool_offers_a_leased_successor_before_commit() {
+    let rig = rig().await;
+    rig.node.chain.lock().unwrap().leased = true;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([6, true])).await["result"],
+        true
+    );
+    let active = client.job.clone().unwrap();
+    let (nonce, block) = client.block_proof(&active, 0);
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let submitted = client
+        .send(
+            "mining.submit",
+            json!(["rig", active["job_id"], hex::encode(nonce)]),
+        )
+        .await;
+
+    let offered = client.read().await;
+    assert_eq!(offered["method"], "mining.standby");
+    assert_eq!(offered["params"]["replaces"], active["job_id"]);
+    let successor = &offered["params"]["job"];
+    assert!(
+        successor["header"]
+            .as_str()
+            .unwrap()
+            .contains(&LEASED_ROOT.to_hex()),
+        "the first standby must carry transactions while the node returns leased work"
+    );
+    assert!(!rig.node.candidates().contains(&block));
+
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    let mut acknowledged = false;
+    loop {
+        let frame = client.read().await;
+        if frame["id"] == submitted {
+            assert_eq!(frame["result"], true);
+            acknowledged = true;
+        }
+        if frame["method"] == "mining.notify" {
+            assert!(acknowledged);
+            assert_eq!(&frame["params"], successor);
+            break;
+        }
+    }
+    drop(client);
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_standby_is_offered_during_the_first_block_write_without_admitting_the_child() {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);

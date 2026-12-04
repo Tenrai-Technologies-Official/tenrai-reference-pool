@@ -84,11 +84,19 @@ struct StandbyRequest {
     epoch: u32,
     target: [u8; 32],
     with_transactions: bool,
+    prefer_transactions: bool,
 }
 
 impl Request {
-    fn accepts(&self, work: &Work) -> bool {
-        (self.standby.is_none() || work.template.transactions == 0) && self.matches(work)
+    fn accepts(&self, work: &Work, requested_transactions: bool) -> bool {
+        self.matches(work)
+            && self.standby.as_ref().is_none_or(|request| {
+                if request.prefer_transactions {
+                    requested_transactions
+                } else {
+                    work.template.transactions == 0
+                }
+            })
     }
 
     fn matches(&self, work: &Work) -> bool {
@@ -235,6 +243,7 @@ impl WorkSource {
                 epoch: current.template.epoch,
                 target: current.template.target,
                 with_transactions,
+                prefer_transactions: with_transactions && current.template.transactions > 0,
             }),
         )
     }
@@ -358,7 +367,7 @@ impl Source {
                 if shared.height == height
                     && (shared.requested_transactions || request.standby.is_some())
                     && shared.work.fetched.elapsed() < TEMPLATE_LEASE
-                    && request.accepts(&shared.work) =>
+                    && request.accepts(&shared.work, shared.requested_transactions) =>
             {
                 let _ = request.reply.send(Ok(Arc::clone(&shared.work)));
             }
@@ -387,9 +396,12 @@ impl Source {
             return None;
         }
         let active = self.pending.iter().any(|request| request.standby.is_none());
-        let standby = self.pending.iter().any(|request| request.standby.is_some());
+        let next_standby = self.pending.iter().find_map(|request| request.standby);
+        let standby = next_standby.is_some();
+        let standby_prefers_transactions =
+            next_standby.is_some_and(|request| request.prefer_transactions);
         let optional_pending = refilling || probe.is_some();
-        if !active && optional_pending {
+        if !active && optional_pending && !standby_prefers_transactions {
             return None;
         }
         if !standby {
@@ -399,8 +411,9 @@ impl Source {
             && standby
             && !optional_pending
             && self.active_leases_since_empty >= MAX_ACTIVE_LEASES_BEFORE_STANDBY;
-        let request_transactions = active && !reserve_for_standby;
+        let request_transactions = (active && !reserve_for_standby) || standby_prefers_transactions;
         if !active
+            && !request_transactions
             && !self.filler_due
             && self.retry_at.is_none()
             && let Some(started) = self.probe(height)
@@ -453,7 +466,7 @@ impl Source {
                             continue;
                         }
                         if (!reserve_for_standby || request.standby.is_some())
-                            && request.accepts(&work)
+                            && request.accepts(&work, request_transactions)
                         {
                             let _ = request.reply.send(Ok(Arc::clone(&work)));
                         } else {
@@ -466,11 +479,11 @@ impl Source {
                         height,
                         requested_transactions: request_transactions,
                     });
-                } else if let Some(index) = self
-                    .pending
-                    .iter()
-                    .position(|request| !request.reply.is_closed() && request.accepts(&work))
-                    && let Some(request) = self.pending.remove(index)
+                } else if let Some(index) = self.pending.iter().position(|request| {
+                    !request.reply.is_closed()
+                        && (!reserve_for_standby || request.standby.is_some())
+                        && request.accepts(&work, request_transactions)
+                }) && let Some(request) = self.pending.remove(index)
                 {
                     let needs_filler =
                         self.filler.borrow().as_ref().is_none_or(|filler| {
@@ -478,10 +491,14 @@ impl Source {
                         });
                     let delivered = request.reply.send(Ok(work)).is_ok();
                     self.filler_due |= needs_filler;
-                    self.active_leases_since_empty = self
-                        .active_leases_since_empty
-                        .saturating_add(u8::from(delivered && standby))
-                        .min(MAX_ACTIVE_LEASES_BEFORE_STANDBY);
+                    if delivered && reserve_for_standby {
+                        self.active_leases_since_empty = 0;
+                    } else {
+                        self.active_leases_since_empty = self
+                            .active_leases_since_empty
+                            .saturating_add(u8::from(delivered && standby))
+                            .min(MAX_ACTIVE_LEASES_BEFORE_STANDBY);
+                    }
                 }
             }
             Err(error) => {
@@ -512,7 +529,10 @@ impl Source {
             .enumerate()
             .find_map(|(index, request)| {
                 let standby = request.standby?;
-                (standby.with_transactions && standby.height == height).then_some((index, standby))
+                (standby.with_transactions
+                    && !standby.prefer_transactions
+                    && standby.height == height)
+                    .then_some((index, standby))
             })?;
         let hasher = self.hashers.get(standby.epoch)?;
         let started = Instant::now();
