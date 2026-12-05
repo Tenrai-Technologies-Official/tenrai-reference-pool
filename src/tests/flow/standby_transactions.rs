@@ -208,7 +208,11 @@ async fn transaction_standby_successors_are_durable_before_the_batch_reply() {
     assert!(is_leased(&active) && is_leased(next));
     assert_eq!(offer["params"]["batchable"], true);
 
-    let tail_offer = client.read().await;
+    // With quick template fetches the successor can arrive before the new active job.
+    let tail_offer = match offers.next() {
+        Some(frame) => frame,
+        None => client.read().await,
+    };
     assert_eq!(tail_offer["method"], "mining.standby");
     assert_eq!(tail_offer["params"]["replaces"], next["job_id"]);
     assert_eq!(tail_offer["params"]["batchable"], true);
