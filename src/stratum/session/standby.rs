@@ -105,10 +105,11 @@ where
             || self.standby.pending.is_some()
             || self.standby.ready.len() >= self.standby.window
             || self.standby.issued.len() >= MAX_TEMPLATES
+            // A batching miner gets transaction successors up to its window, so it keeps
+            // mining while each block waits for its durable commit.
             || self.standby.ready.back().is_some_and(|tail| {
                 tail.job.work.template.transactions > 0
                     && (!self.standby.batches()
-                        || self.standby.ready.len() >= 2
                         || self
                             .work
                             .as_ref()

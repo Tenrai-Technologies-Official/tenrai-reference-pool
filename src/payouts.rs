@@ -115,9 +115,10 @@ impl Payouts {
         let mut checked = self.checked;
         loop {
             let compound = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
                 _ = ticker.tick() => false,
                 _ = compounding.tick() => true,
-                _ = shutdown.changed() => return,
             };
             if compound {
                 if checked && self.settings.compound_above > 0 {
@@ -273,6 +274,10 @@ impl Payouts {
         let mut reserve = if subtract { 0 } else { FEE_RESERVE };
         let mut paid = BTreeSet::new();
         for sent in 0..self.settings.batches {
+            // A stopping pool starts no new payout.
+            if *self.shutdown.borrow() {
+                return Ok(());
+            }
             let payable = self
                 .reader
                 .read({
@@ -600,6 +605,9 @@ impl Payouts {
                     tracing::error!("payout {id} was sent but not recorded: {error:#}");
                     return Sending::Unknown;
                 }
+                if let Ok(mut seen) = self.unresolved.lock() {
+                    seen.remove(&id);
+                }
                 tracing::info!(
                     "payout {id}: {} TRAI to {} miners, fee {} TRAI, transaction {}{}",
                     format_trai(total),
@@ -667,9 +675,16 @@ impl Payouts {
                 } else {
                     "was not confirmed"
                 };
-                tracing::warn!(
-                    "payout {id} {state}; asking again under the same request id: {error}"
-                );
+                // Asked again every pass; warn once per payout.
+                if self.unresolved.lock().is_ok_and(|mut seen| seen.insert(id)) {
+                    tracing::warn!(
+                        "payout {id} {state}; asking again under the same request id: {error}"
+                    );
+                } else {
+                    tracing::debug!(
+                        "payout {id} {state}; asking again under the same request id: {error}"
+                    );
+                }
                 Sending::Unknown
             }
         }
@@ -684,7 +699,14 @@ impl Payouts {
             Ok(observed) => observed,
             Err(error) => {
                 tracing::debug!("cannot ask the node about payout {id}: {error}");
-                self.review(id, transaction);
+                // A pruned node no longer knows old transactions; the daemon's closure still decides.
+                if valid_until
+                    .is_some_and(|until| before.height > until.saturating_add(VALIDITY_GRACE))
+                {
+                    self.expired(id, transaction).await;
+                } else {
+                    self.review(id, transaction);
+                }
                 return;
             }
         };
@@ -721,8 +743,86 @@ impl Payouts {
                 tracing::warn!("payout {id} failed ({reason}); its amounts return to the balances");
                 self.close(id, false, Some(reason)).await;
             }
-            Verdict::Expired => self.review(id, transaction),
+            Verdict::Expired => self.expired(id, transaction).await,
             Verdict::Open => {}
+        }
+    }
+
+    /// Past its validity only the daemon's sealed closure releases a sent payout.
+    async fn expired(&self, id: i64, transaction: &str) {
+        match self.closure(id).await {
+            Ok(Some(closed)) if closed == transaction => {
+                tracing::warn!(
+                    "payout {id} expired unused (transaction {}); its amounts return to the balances",
+                    &transaction[..transaction.len().min(16)]
+                );
+                self.close(id, false, Some("expired unused".into())).await;
+            }
+            Ok(_) => self.review(id, transaction),
+            Err(error) => {
+                tracing::debug!("cannot ask the wallet daemon how payout {id} closed: {error:#}");
+                self.review(id, transaction);
+            }
+        }
+    }
+
+    /// The transaction the daemon sealed as expired unused under this payout's request.
+    async fn closure(&self, id: i64) -> Result<Option<String>> {
+        let (payout, policy, recorded) = self
+            .reader
+            .read(move |connection| {
+                Ok((
+                    read::open_payout(connection, id)?,
+                    read::payout_policy(connection, id)?,
+                    read::attempt_scope(connection, id)?,
+                ))
+            })
+            .await?;
+        let (Some(payout), Some(recorded)) = (payout, recorded) else {
+            return Ok(None);
+        };
+        if payout.status != PayoutStatus::Sent {
+            return Ok(None);
+        }
+        let (scope, ..) = self
+            .wallet
+            .payment_scope(self.network, self.chain_id)
+            .await?;
+        if scope != recorded {
+            return Ok(None);
+        }
+        let (fee, subtract, maximum_fee) = match policy.as_ref() {
+            Some(policy) => (
+                policy.fee.as_str(),
+                policy.subtract_fee,
+                Some(policy.maximum_fee),
+            ),
+            None => (
+                self.settings.fee.as_str(),
+                self.settings.fee_payer == FeePayer::Miners,
+                self.settings.fee_max,
+            ),
+        };
+        let recipients: Vec<(String, u64)> = payout
+            .items
+            .iter()
+            .map(|(_, address, amount)| (address.clone(), *amount))
+            .collect();
+        match self
+            .wallet
+            .closure(
+                &recipients,
+                fee,
+                &payout.request_id,
+                subtract,
+                &scope,
+                maximum_fee,
+            )
+            .await
+        {
+            Err(WalletError::ExpiredUnused(transaction)) => Ok(Some(transaction)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -767,7 +867,8 @@ impl Payouts {
             .pending_executable_compounds
             .or(status.pending_compounds)
             .unwrap_or(status.pending_sends);
-        match self.reader.read(read::has_prepared_payouts).await {
+        // A payout waiting for recovery stays reserved but must not stop compounding.
+        match self.reader.read(read::has_sendable_prepared_payouts).await {
             Ok(true) => {
                 if open == 0
                     && status.compound_for_payout
@@ -874,17 +975,20 @@ impl Payouts {
     }
 
     async fn compound_for_payout(&self) -> Result<()> {
-        let (scope, _, _) = self
-            .wallet
-            .payment_scope(self.network, self.chain_id)
-            .await?;
         let requested = self
             .unresolved
             .lock()
             .is_ok_and(|review| review.compound_requested);
+        if !requested {
+            return Ok(());
+        }
+        let (scope, _, _) = self
+            .wallet
+            .payment_scope(self.network, self.chain_id)
+            .await?;
         let Some((amount, stored_fee)) = self
             .reader
-            .read(move |connection| read::oldest_prepared_amount(connection, &scope, requested))
+            .read(move |connection| read::oldest_deferred_amount(connection, &scope))
             .await?
         else {
             return Ok(());

@@ -18,6 +18,7 @@ use url::Url;
 
 const OUTCOME_UNKNOWN: i64 = -32002;
 const FAILED: i64 = -32000;
+const EXPIRED_UNUSED: i64 = -32004;
 const LEGACY_COIN_INDEX_BEHIND: &str =
     "public coins are behind a certified spend; refresh from an up-to-date node before planning";
 // Bound daemon replies before parsing JSON.
@@ -47,6 +48,9 @@ pub enum WalletError {
     Unreachable(String),
     #[error("the wallet daemon's public coin index is behind a certified spend")]
     PublicCoinIndexBehind,
+    /// The daemon proved at a finalized height past the validity that all inputs were unspent.
+    #[error("the original transaction {0} expired provably unused")]
+    ExpiredUnused(String),
     #[error("the wallet daemon answered {code}: {message}")]
     Rpc { code: i64, message: String },
     #[error("the wallet daemon sent an unreadable answer: {0}")]
@@ -206,6 +210,18 @@ impl Wallet {
             {
                 return Err(WalletError::PublicCoinIndexBehind);
             }
+            if method == "send_many"
+                && status.is_success()
+                && answer["jsonrpc"] == "2.0"
+                && answer["id"] == id
+                && answer.get("result").is_none()
+                && code == Some(EXPIRED_UNUSED)
+                && error["data"]["reason"] == "expired_unused"
+                && error["data"]["retryable"] == false
+                && let Some(transaction) = message.and_then(expired_transaction)
+            {
+                return Err(WalletError::ExpiredUnused(transaction));
+            }
             return Err(WalletError::Rpc {
                 code: code.unwrap_or(FAILED),
                 message: message.unwrap_or_default().chars().take(300).collect(),
@@ -363,6 +379,29 @@ impl Wallet {
         .await
     }
 
+    /// Asks how the daemon closed an earlier request, without broadcasting anything.
+    pub(crate) async fn closure(
+        &self,
+        recipients: &[(String, u64)],
+        fee: &str,
+        request_id: &str,
+        subtract_fee: bool,
+        scope: &RequestScope,
+        maximum_fee: Option<u64>,
+    ) -> Result<Receipt, WalletError> {
+        self.send_many_request(
+            recipients,
+            fee,
+            request_id,
+            subtract_fee,
+            true,
+            Some((scope, true)),
+            false,
+            maximum_fee,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send_many_request(
         &self,
@@ -388,7 +427,7 @@ impl Wallet {
         if let Some(maximum) = maximum_fee {
             params["max_fee"] = json!(format_trai(maximum));
         }
-        if !dry_run {
+        if !dry_run || binding.is_some_and(|(_, recovery_only)| recovery_only) {
             params["request_id"] = json!(request_id);
         }
         if let Some((scope, recovery_only)) = binding {
@@ -523,6 +562,16 @@ impl Wallet {
 
 fn atoms(text: &str) -> Result<u64, WalletError> {
     trai_atoms(text).map_err(|error| WalletError::Answer(format!("{text}: {error:#}")))
+}
+
+/// The transaction named by the daemon's expired-unused answer, if the text is exactly that answer.
+fn expired_transaction(message: &str) -> Option<String> {
+    let id = message
+        .strip_prefix("original transaction ")?
+        .strip_suffix(" expired provably unused; this request will not plan another payment")?;
+    Hash384::from_hex(id)
+        .map(|hash| hash.to_hex())
+        .filter(|canonical| canonical == id)
 }
 
 /// Treat a malformed acknowledgement as an unresolved request.

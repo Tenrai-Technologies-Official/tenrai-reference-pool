@@ -182,7 +182,7 @@ async fn a_durable_native_winner_gets_one_exclusive_leased_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transaction_standby_keeps_two_successors_durable_before_the_batch_reply() {
+async fn transaction_standby_successors_are_durable_before_the_batch_reply() {
     let rig = rig().await;
     rig.node.chain.lock().unwrap().leased = true;
     let (stop, pool) = start(&rig.config);
@@ -234,11 +234,13 @@ async fn transaction_standby_keeps_two_successors_durable_before_the_batch_reply
         .write_all((batch.to_string() + "\n").as_bytes())
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
-            .await
-            .is_err()
-    );
+    // Nothing answers the batch before its blocks are durable; more successors may come.
+    while let Ok(line) =
+        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line()).await
+    {
+        let frame: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+        assert_eq!(frame["method"], "mining.standby", "{frame}");
+    }
     assert!(!rig.node.candidates().contains(&first));
     assert!(!rig.node.candidates().contains(&second));
     assert!(!rig.node.candidates().contains(&third));
@@ -270,6 +272,54 @@ async fn transaction_standby_keeps_two_successors_durable_before_the_batch_reply
             .then_some(())
     })
     .await;
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batching_miner_gets_transaction_successors_up_to_its_window() {
+    let rig = rig().await;
+    rig.node.chain.lock().unwrap().leased = true;
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([4, true])).await["result"],
+        true
+    );
+    let mut offers = client.submit_block().await.into_iter();
+    let mut jobs = VecDeque::new();
+    tokio::time::timeout(WAIT, async {
+        while jobs.len() < 5 {
+            let frame = match offers.next() {
+                Some(frame) => frame,
+                None => client.read().await,
+            };
+            if frame["method"] != "mining.standby" {
+                continue;
+            }
+            if jobs.is_empty() {
+                let active = client.job.clone().unwrap();
+                if frame["params"]["replaces"] != active["job_id"] {
+                    continue;
+                }
+                jobs.push_back(active);
+            } else if frame["params"]["replaces"] != jobs.back().unwrap()["job_id"] {
+                continue;
+            }
+            assert_eq!(frame["params"]["batchable"], true);
+            let job = frame["params"]["job"].clone();
+            assert!(is_leased(&job));
+            jobs.push_back(job);
+        }
+    })
+    .await
+    .expect("four transaction successors, not two");
+    let leased = jobs
+        .iter()
+        .skip(1)
+        .map(|job| job["job_id"].as_str().unwrap());
+    assert_eq!(leased.collect::<std::collections::BTreeSet<_>>().len(), 4);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
 }

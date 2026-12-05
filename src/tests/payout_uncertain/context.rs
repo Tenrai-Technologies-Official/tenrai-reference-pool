@@ -37,6 +37,8 @@ struct FixtureState {
     wallet_methods: Vec<String>,
     balance_faults: VecDeque<(StatusCode, Value)>,
     largest_output: &'static str,
+    closures: Vec<Value>,
+    expired_unused: Option<String>,
 }
 
 struct Backend {
@@ -64,6 +66,8 @@ fn backend() -> Arc<Backend> {
             wallet_methods: Vec::new(),
             balance_faults: VecDeque::new(),
             largest_output: "10.00000000",
+            closures: Vec::new(),
+            expired_unused: None,
         }),
         signing,
         public_key,
@@ -262,11 +266,26 @@ async fn respond(State(backend): State<Arc<Backend>>, request: Request) -> Respo
             let fault = (method == "balance")
                 .then(|| state.balance_faults.pop_front())
                 .flatten();
+            let closure = method == "send_many"
+                && request["params"]["dry_run"] == true
+                && request["params"]["recovery_only"] == true;
+            if closure {
+                state.closures.push(request["params"].clone());
+            }
             if let Some((status, mut reply)) = fault {
                 if reply.get("id").is_none() {
                     reply["id"] = request["id"].clone();
                 }
                 (status, reply, height, false)
+            } else if let Some(transaction) = state.expired_unused.clone().filter(|_| closure) {
+                (
+                    StatusCode::OK,
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32004,
+                        "message":format!("original transaction {transaction} expired provably unused; this request will not plan another payment"),
+                        "data":{"reason":"expired_unused","retryable":false}}}),
+                    height,
+                    false,
+                )
             } else {
                 let result = match method {
                     "status" => {
@@ -561,6 +580,53 @@ async fn a_fragmented_round_rotates_partial_payments_to_other_miners() {
 }
 
 #[tokio::test]
+async fn a_stopping_pool_starts_no_payout_in_a_round() {
+    let (backend, base, task) = serving().await;
+    let path = test_support::temp_path("payout-round-stop").with_extension("sqlite");
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.batches = 3;
+    let (stop, stopping) = watch::channel(true);
+    payouts.shutdown = stopping;
+    payouts.writer.send(Op::Miner {
+        id: 1,
+        address: test_support::address(2),
+        at: 1,
+    });
+    payouts.writer.flush().await;
+    let connection = db::connect(&path, false).unwrap();
+    connection
+        .execute(
+            "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(1,?1,0,0,?1)",
+            [500_000_000_i64],
+        )
+        .unwrap();
+    drop(connection);
+
+    payouts.round().await.unwrap();
+    assert!(
+        payouts
+            .reader
+            .read(read::open_payouts)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(backend.state.lock().unwrap().sends.is_empty());
+
+    stop.send(false).unwrap();
+    payouts.round().await.unwrap();
+    assert_eq!(
+        payouts.reader.read(read::open_payouts).await.unwrap().len(),
+        1
+    );
+    assert_eq!(backend.state.lock().unwrap().sends.len(), 1);
+    drop(payouts);
+    writer.join().unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn unknown_expiry_backend_rollback_and_missing_history_never_recredit_or_create_a_new_id() {
     for pinned in [false, true] {
         let (backend, base, task) = serving().await;
@@ -719,6 +785,94 @@ async fn a_context_bound_terminal_failure_returns_credit_once_and_allows_one_new
     writer.join().unwrap();
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn only_the_daemons_expired_unused_closure_of_the_recorded_transaction_returns_credit() {
+    for history in [Scenario::UnknownExpired, Scenario::HistoryUnavailable] {
+        let (backend, base, task) = serving().await;
+        let path = test_support::temp_path("payout-expired-unused").with_extension("sqlite");
+        let (mut payouts, writer) = service(&path, base, true).await;
+        let open = payouts.reader.read(read::open_payouts).await.unwrap();
+        let (id, request_id) = (open[0].id, open[0].request_id.clone());
+        let (scope, ..) = payouts
+            .wallet
+            .payment_scope(payouts.network, payouts.chain_id)
+            .await
+            .unwrap();
+        let recovery_only = payouts
+            .writer
+            .call(|done| Op::PayoutAttempt {
+                id,
+                request_id: request_id.clone(),
+                scope,
+                done,
+            })
+            .await
+            .unwrap();
+        assert!(!recovery_only);
+        payouts
+            .writer
+            .call(|done| Op::PayoutSent {
+                id,
+                transaction: "ab".repeat(48),
+                fee: 10,
+                valid_until: Some(100),
+                fee_shares: Vec::new(),
+                at: 2,
+                done,
+            })
+            .await
+            .unwrap();
+        let (_, cached_ahead) = watch::channel(300);
+        payouts.heights = cached_ahead;
+        scenario(&backend, history);
+
+        payouts.follow(id, &"ab".repeat(48), Some(100)).await;
+        still_reserved(&payouts, &request_id).await;
+        backend.state.lock().unwrap().expired_unused = Some("cd".repeat(48));
+        payouts.follow(id, &"ab".repeat(48), Some(100)).await;
+        still_reserved(&payouts, &request_id).await;
+
+        backend.state.lock().unwrap().expired_unused = Some("ab".repeat(48));
+        payouts.follow(id, &"ab".repeat(48), Some(100)).await;
+        payouts.follow(id, &"ab".repeat(48), Some(100)).await;
+        let balance = payouts
+            .reader
+            .read(|connection| read::balance(connection, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                balance.unpaid,
+                balance.pending,
+                balance.paid,
+                balance.earned
+            ),
+            (RESERVED, 0, 0, u128::from(RESERVED))
+        );
+        {
+            let state = backend.state.lock().unwrap();
+            assert!(state.sends.is_empty());
+            assert_eq!(state.closures.len(), 3);
+            assert!(state.closures.iter().all(|params| {
+                params["request_id"] == request_id.as_str()
+                    && params["expected_request_archive_id"] == "69".repeat(32)
+            }));
+        }
+        payouts.round().await.unwrap();
+        let open = payouts.reader.read(read::open_payouts).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_ne!(open[0].request_id, request_id);
+        assert_eq!(
+            backend.state.lock().unwrap().sends.as_slice(),
+            [open[0].request_id.clone()]
+        );
+        drop(payouts);
+        writer.join().unwrap();
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 #[path = "bounds.rs"]

@@ -228,6 +228,17 @@ pub fn has_prepared_payouts(connection: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+/// Not yet attempted, or deferred before submission.
+pub fn has_sendable_prepared_payouts(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM payouts p INDEXED BY payouts_open
+         JOIN payout_attempts a ON a.payout_id=p.id
+         WHERE p.status < 2 AND p.status=?1
+           AND (a.attempted=0 OR EXISTS(SELECT 1 FROM payout_preflight_deferrals d WHERE d.payout_id=p.id)))",
+        [PayoutStatus::Prepared.code()], |row| row.get(0),
+    )
+}
+
 #[derive(Clone)]
 pub struct PayoutAdmission {
     pub scope: crate::wallet::RequestScope,
@@ -326,26 +337,25 @@ pub fn parked_payout_reserve(
     Ok(Some(reserve))
 }
 
-pub fn oldest_prepared_amount(
+/// Amount and fee of the oldest deferred payout in this scope.
+pub fn oldest_deferred_amount(
     connection: &Connection,
     scope: &crate::wallet::RequestScope,
-    requested: bool,
 ) -> rusqlite::Result<Option<(u64, Option<u64>)>> {
     connection
         .query_row(
             "SELECT p.total, CASE WHEN f.subtract_fee=1 THEN 0 ELSE f.maximum_fee END
-         FROM payouts p JOIN payout_attempts a ON a.payout_id=p.id
+         FROM payouts p INDEXED BY payouts_open_id JOIN payout_attempts a ON a.payout_id=p.id
+         JOIN payout_preflight_deferrals d ON d.payout_id=p.id
          LEFT JOIN payout_policies f ON f.payout_id=p.id
-         WHERE p.id=(SELECT id FROM payouts INDEXED BY payouts_open_id
-                     WHERE status < 2 AND status=?1 ORDER BY id LIMIT 1)
+         WHERE p.status < 2 AND p.status=?1
            AND a.attempted=1 AND a.archive_id=?2 AND a.account=?3 AND a.chain_id=?4
-           AND (?5 OR NOT EXISTS (SELECT 1 FROM payout_preflight_deferrals WHERE payout_id=p.id))",
+         ORDER BY p.id LIMIT 1",
             params![
                 PayoutStatus::Prepared.code(),
                 scope.archive_id,
                 scope.account,
-                scope.chain_id,
-                requested
+                scope.chain_id
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -383,6 +393,38 @@ pub fn open_payout_page(
         .collect::<rusqlite::Result<_>>()?;
     attach_payout_items(connection, &mut payouts)?;
     Ok(payouts)
+}
+
+/// One open payout with its recipients in first-send order.
+pub fn open_payout(connection: &Connection, id: i64) -> rusqlite::Result<Option<OpenPayout>> {
+    let Some(payout) = open_payout_page(connection, (id - 1).max(0), id.max(0), 1)?.pop() else {
+        return Ok(None);
+    };
+    Ok((payout.id == id).then_some(payout))
+}
+
+/// The daemon archive, account and chain an attempted payout was bound to.
+pub fn attempt_scope(
+    connection: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<crate::wallet::RequestScope>> {
+    let row: Option<(Option<String>, Option<u32>, Option<String>)> = connection
+        .query_row(
+            "SELECT archive_id,account,chain_id FROM payout_attempts WHERE payout_id=?1 AND attempted=1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((Some(archive_id), Some(account), Some(chain_id))) => {
+            Some(crate::wallet::RequestScope {
+                archive_id,
+                account,
+                chain_id,
+            })
+        }
+        _ => None,
+    })
 }
 
 pub fn open_payouts(connection: &Connection) -> rusqlite::Result<Vec<OpenPayout>> {

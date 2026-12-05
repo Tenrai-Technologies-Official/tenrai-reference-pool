@@ -299,7 +299,8 @@ struct Source {
 
 impl Source {
     async fn run(mut self, mut requests: mpsc::Receiver<Request>, block_rate: u32) {
-        let slot = Duration::from_nanos(1_000_000_000 / u64::from(block_rate.max(1)));
+        // Refill standby jobs eight times per block slot.
+        let slot = Duration::from_nanos(125_000_000 / u64::from(block_rate.max(1)));
         let mut ticker = interval(slot);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sync = interval(SYNC_CHECK);

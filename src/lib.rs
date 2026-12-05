@@ -76,6 +76,8 @@ const WALLET_RETRY: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 const CANDIDATE_WORKERS: usize = 8;
+/// How long a stopping pool waits for a payout send that is already at the wallet daemon.
+const PAYOUT_STOP: Duration = Duration::from_secs(60);
 
 pub async fn run(config: Config) -> Result<()> {
     serve(config, wait_for_stop()).await
@@ -362,9 +364,10 @@ async fn serve_open(
         wallet.clone(),
     );
     background.push(lifecycle::spawn(shutdown.clone(), ledger.run(receiver)));
+    let mut payout_job = None;
     if let Some(wallet) = wallet {
-        background.push(lifecycle::spawn(
-            shutdown.clone(),
+        // Kept on stop, so a send the daemon already has still gets recorded.
+        let (handle, job) = lifecycle::spawn_graceful(
             payouts::Payouts {
                 wallet,
                 checked: reached.is_some(),
@@ -381,7 +384,9 @@ async fn serve_open(
                 unresolved: Default::default(),
             }
             .run(),
-        ));
+        );
+        background.push(handle);
+        payout_job = Some(job);
     }
     background.extend(tasks::start(Arc::clone(&hub), node.clone()));
 
@@ -400,6 +405,14 @@ async fn serve_open(
     tracing::info!("stopping");
     let _ = stopping.send(true);
     hub.work.stop_builds();
+    if let Some(job) = payout_job
+        && !job.finish(PAYOUT_STOP).await
+    {
+        tracing::warn!(
+            "a payout send was still open after {} s; it is asked for again after the restart",
+            PAYOUT_STOP.as_secs()
+        );
+    }
     background.join().await;
     hub.work.close().await?;
     let _verifiers = Arc::clone(&hub.verify)

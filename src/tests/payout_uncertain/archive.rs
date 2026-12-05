@@ -1136,3 +1136,70 @@ async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded(
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn a_payout_waiting_for_recovery_does_not_hold_back_compounding() {
+    let path = test_support::temp_path("recovery-compound").with_extension("sqlite");
+    let journal = test_support::temp_path("recovery-compound-daemon").with_extension("sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.supports_compound_limit = true;
+        state.supports_payout_compound = true;
+        state.outputs = 5_000;
+    }
+    let (payouts, writer) = service(&path, base.clone(), true).await;
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+    let (scope, _, _) = payouts
+        .wallet
+        .payment_scope(payouts.network, payouts.chain_id)
+        .await
+        .unwrap();
+    assert!(
+        !payouts
+            .writer
+            .call(|done| Op::PayoutAttempt {
+                id,
+                request_id: request_id.clone(),
+                scope,
+                done,
+            })
+            .await
+            .unwrap()
+    );
+    drop(payouts);
+    writer.join().unwrap();
+    // Restarted between the attempt and the post: the daemon never saw the request.
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.compound_above = 64;
+    let recipients = [(test_support::address(2), RESERVED)];
+    for _ in 0..2 {
+        assert_eq!(
+            payouts.send(id, &request_id, &recipients, &[1]).await,
+            Sending::Unknown
+        );
+    }
+    payouts.compound().await;
+    let compounds = daemon
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "compound")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(compounds.len(), 1);
+    assert!(compounds[0]["params"].get("payout_amount").is_none());
+    assert_reserved(&payouts, id, &request_id).await;
+    assert_eq!(effects(&journal), 0);
+    assert!(
+        sends(&daemon)
+            .iter()
+            .all(|call| call["recovery_only"] == true)
+    );
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
