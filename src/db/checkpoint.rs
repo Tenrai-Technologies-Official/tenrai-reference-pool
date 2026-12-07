@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WAL_POLL: Duration = Duration::from_millis(250);
-const WAL_GROWTH_BYTES: u64 = 8 << 20;
+// Batch checkpoint writes to reduce contention with the node.
+const WAL_POLL: Duration = Duration::from_secs(1);
+const WAL_GROWTH_BYTES: u64 = 32 << 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
 
 #[derive(Default)]

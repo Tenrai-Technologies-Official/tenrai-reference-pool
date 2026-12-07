@@ -299,7 +299,9 @@ struct Source {
 
 impl Source {
     async fn run(mut self, mut requests: mpsc::Receiver<Request>, block_rate: u32) {
-        // Refill standby jobs eight times per block slot.
+        // Eight template fetches per block slot: a miner's standby window refills one job per tick,
+        // and under transaction load every job needs a template of its own, so the tick set how
+        // long a miner went without work.
         let slot = Duration::from_nanos(125_000_000 / u64::from(block_rate.max(1)));
         let mut ticker = interval(slot);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);

@@ -1,3 +1,7 @@
 # MSVC prints import-library notices on stdout.
 [target.'cfg(target_env = "msvc")']
 rustflags = ["-A", "linker_messages"]
+
+# Use fdatasync for data durability on Unix.
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"

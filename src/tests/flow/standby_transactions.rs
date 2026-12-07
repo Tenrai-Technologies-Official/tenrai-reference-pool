@@ -319,10 +319,7 @@ async fn a_batching_miner_gets_transaction_successors_up_to_its_window() {
     })
     .await
     .expect("four transaction successors, not two");
-    let leased = jobs
-        .iter()
-        .skip(1)
-        .map(|job| job["job_id"].as_str().unwrap());
+    let leased = jobs.iter().skip(1).map(|job| job["job_id"].as_str().unwrap());
     assert_eq!(leased.collect::<std::collections::BTreeSet<_>>().len(), 4);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
