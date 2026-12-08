@@ -74,11 +74,8 @@ pub(super) fn worker(
         "invalid accepted-work worker name"
     );
     if let Some(id) = transaction
-        .query_row(
-            "SELECT id FROM workers WHERE miner_id=?1 AND name=?2",
-            params![miner, name],
-            |row| row.get::<_, WorkerId>(0),
-        )
+        .prepare_cached("SELECT id FROM workers WHERE miner_id=?1 AND name=?2")?
+        .query_row(params![miner, name], |row| row.get::<_, WorkerId>(0))
         .optional()?
     {
         ensure!(id > 0 && id <= MAX_WORKER_ID, "invalid stored worker ID");

@@ -48,11 +48,8 @@ pub(in crate::db) fn apply(
     let miner = super::miner(transaction, &request.key.address, at)?;
     let since = at.saturating_sub(request.lookback_millis.max(ACTIVE_KEPT_MILLIS));
     let active = transaction
-        .query_row(
-            "SELECT last_seen FROM accepted_participants WHERE miner_id=?1",
-            [miner],
-            |row| row.get::<_, u64>(0),
-        )
+        .prepare_cached("SELECT last_seen FROM accepted_participants WHERE miner_id=?1")?
+        .query_row([miner], |row| row.get::<_, u64>(0))
         .optional()?;
     if active.is_none_or(|seen| seen < since) {
         transaction.execute(
@@ -69,38 +66,48 @@ pub(in crate::db) fn apply(
         );
     }
     let worker = super::worker(transaction, miner, &request.key.name, at)?;
-    let accepted: u64 = transaction.query_row(
-        "SELECT accepted FROM workers WHERE id=?1",
-        [worker],
-        |row| row.get(0),
-    )?;
+    let accepted: u64 = transaction
+        .prepare_cached("SELECT accepted FROM workers WHERE id=?1")?
+        .query_row([worker], |row| row.get(0))?;
     let accepted = accepted
         .checked_add(1)
         .filter(|n| *n <= i64::MAX as u64)
         .ok_or_else(|| anyhow!("worker accepted counter exhausted"))?;
-    transaction.execute(
-        "UPDATE workers SET accepted=?2,last_seen=MAX(last_seen,?3) WHERE id=?1",
-        params![worker, accepted, i64::try_from(at)?],
-    )?;
-    transaction.execute(
-        "INSERT INTO accepted_participants(miner_id,last_seen) VALUES(?1,?2)
-        ON CONFLICT(miner_id) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
-        params![miner, i64::try_from(at)?],
-    )?;
+    transaction
+        .prepare_cached("UPDATE workers SET accepted=?2,last_seen=MAX(last_seen,?3) WHERE id=?1")?
+        .execute(params![worker, accepted, i64::try_from(at)?])?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO accepted_participants(miner_id,last_seen) VALUES(?1,?2)
+             ON CONFLICT(miner_id) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
+        )?
+        .execute(params![miner, i64::try_from(at)?])?;
     if let Some(source) = request.source {
-        transaction.execute(
-            "INSERT INTO share_sources(miner_id,source,last_seen) VALUES(?1,?2,?3)
-            ON CONFLICT(miner_id,source) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
-            params![miner, source.as_slice(), i64::try_from(at)?],
-        )?;
-        transaction.execute("DELETE FROM share_sources WHERE miner_id=?1 AND source NOT IN (
-            SELECT source FROM share_sources WHERE miner_id=?1 ORDER BY last_seen DESC,source DESC LIMIT 16)", [miner])?;
+        transaction
+            .prepare_cached(
+                "INSERT INTO share_sources(miner_id,source,last_seen) VALUES(?1,?2,?3)
+                 ON CONFLICT(miner_id,source) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
+            )?
+            .execute(params![miner, source.as_slice(), i64::try_from(at)?])?;
+        transaction
+            .prepare_cached(
+                "DELETE FROM share_sources WHERE miner_id=?1 AND source NOT IN (
+                 SELECT source FROM share_sources WHERE miner_id=?1 ORDER BY last_seen DESC,source DESC LIMIT 16)",
+            )?
+            .execute([miner])?;
     }
     if request.key.mode == Mode::Pplns {
-        transaction.execute(
-            "INSERT INTO shares(id,time,miner_id,worker_id,weight) VALUES(?1,?2,?3,?4,?5)",
-            params![id, i64::try_from(at)?, miner, worker, request.weight],
-        )?;
+        transaction
+            .prepare_cached(
+                "INSERT INTO shares(id,time,miner_id,worker_id,weight) VALUES(?1,?2,?3,?4,?5)",
+            )?
+            .execute(params![
+                id,
+                i64::try_from(at)?,
+                miner,
+                worker,
+                request.weight
+            ])?;
     }
     let round_key = match request.key.mode {
         Mode::Pplns => "accepted_round_pplns",
@@ -184,10 +191,24 @@ pub(in crate::db) fn apply(
             })
         })
         .transpose()?;
-    transaction.execute("INSERT INTO accepted_work(fingerprint,id,time,miner_id,worker_id,mode,weight,window_end,block_id,job_id,nonce)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![request.fingerprint.0.as_slice(),id,i64::try_from(at)?,
-            miner,worker,request.key.mode.code(),request.weight,i64::try_from(request.window_end)?,
-            found.as_ref().map(|block|block.id),request.job_id.0.as_slice(), &request.header[248..280]])?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO accepted_work(fingerprint,id,time,miner_id,worker_id,mode,weight,window_end,block_id,job_id,nonce)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        )?
+        .execute(params![
+            request.fingerprint.0.as_slice(),
+            id,
+            i64::try_from(at)?,
+            miner,
+            worker,
+            request.key.mode.code(),
+            request.weight,
+            i64::try_from(request.window_end)?,
+            found.as_ref().map(|block| block.id),
+            request.job_id.0.as_slice(),
+            &request.header[248..280]
+        ])?;
     put_setting(transaction, "accepted_work_sequence", &id.to_string())?;
     put_setting(transaction, "accepted_work_time", &at.to_string())?;
     put_setting(

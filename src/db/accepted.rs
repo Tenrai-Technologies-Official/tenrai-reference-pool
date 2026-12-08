@@ -97,11 +97,14 @@ pub enum AcceptanceError {
 type AcceptedRow = (u64, u64, u32, super::WorkerId, i64, u64, Option<i64>);
 
 pub fn receipt(connection: &Connection, fingerprint: Hash384) -> Result<Option<AcceptedReceipt>> {
-    let value: Option<AcceptedRow> = connection.query_row(
-        "SELECT id,time,miner_id,worker_id,mode,weight,block_id FROM accepted_work WHERE fingerprint=?1",
-        [fingerprint.0.as_slice()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,
-            row.get(4)?,row.get(5)?,row.get(6)?)),
-    ).optional()?;
+    let value: Option<AcceptedRow> = connection
+        .prepare_cached(
+            "SELECT id,time,miner_id,worker_id,mode,weight,block_id FROM accepted_work WHERE fingerprint=?1",
+        )?
+        .query_row([fingerprint.0.as_slice()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+        })
+        .optional()?;
     value
         .map(|(id, time, miner, worker, mode, weight, block)| {
             ensure!(
@@ -162,9 +165,8 @@ pub(super) fn miner(transaction: &Transaction<'_>, address: &str, at: u64) -> Re
         "invalid accepted-work address length"
     );
     if let Some(id) = transaction
-        .query_row("SELECT id FROM miners WHERE address=?1", [address], |row| {
-            row.get::<_, u32>(0)
-        })
+        .prepare_cached("SELECT id FROM miners WHERE address=?1")?
+        .query_row([address], |row| row.get::<_, u32>(0))
         .optional()?
     {
         ensure!(id > 0, "reserved miner ID");
