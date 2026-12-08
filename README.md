@@ -40,6 +40,11 @@ The second command requires a V2 listener enabled with `--pplns-listen-v2-tls`. 
 
 Use a certificate trusted by miners. For the pool's generated self-signed certificate, give miners `stratum.crt` with `--tls-ca`.
 
+The V2 TLS listeners offer [standby jobs](https://github.com/Tenrai-Technologies-Official/tenrai/blob/main/protocol/tenrai-mining-v2.md#standby-jobs)
+to compatible miners. The pool sends those jobs ahead of a block find and
+acknowledges each block solution individually, including in a batch. Older V2
+miners continue to receive ordinary jobs.
+
 ## Rewards and payouts
 
 PPLNS credits shares within the configured work window and lookback. SOLO credits the finder. Both deduct the configured pool fee and credit rewards after finalization. Set `fee-recipient` entries only when distributing a share of those fees.
