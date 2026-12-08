@@ -97,6 +97,41 @@ fn every_message() -> Vec<Message> {
             channel_id: CHANNEL,
             job_id: [0xab; 48],
         },
+        Message::StandbyOffer {
+            window: 6,
+            batch: true,
+        },
+        Message::EnableStandby {
+            channel_id: CHANNEL,
+            request_id: 3,
+            window: 6,
+            batch: true,
+        },
+        Message::EnableStandbyResult {
+            channel_id: CHANNEL,
+            request_id: 3,
+            accepted: true,
+        },
+        Message::StandbyJob {
+            job: job(),
+            replaces: [0xcd; 48],
+            batchable: true,
+        },
+        Message::SubmitBlockBatch {
+            channel_id: CHANNEL,
+            proofs: vec![
+                message::BlockProof {
+                    sequence_number: 4,
+                    job_id: [0xcd; 48],
+                    nonce: [1; 32],
+                },
+                message::BlockProof {
+                    sequence_number: 5,
+                    job_id: [0xab; 48],
+                    nonce: [2; 32],
+                },
+            ],
+        },
     ]
 }
 

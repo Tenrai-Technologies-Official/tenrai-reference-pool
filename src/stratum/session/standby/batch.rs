@@ -31,7 +31,7 @@ where
                 .await;
         };
         if !self.ready()
-            || !matches!(&self.wire, Wire::V1(_))
+            || !matches!(&self.wire, Wire::V1(_) | Wire::V2(_))
             || !self.standby.batches()
             || submissions.len() > self.standby.window
         {

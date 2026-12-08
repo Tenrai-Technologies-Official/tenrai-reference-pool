@@ -18,6 +18,12 @@ const SUBMIT_SHARE: u8 = 0x1a;
 const SUBMIT_SHARES_SUCCESS: u8 = 0x1c;
 const SUBMIT_SHARES_ERROR: u8 = 0x1d;
 const SET_TARGET: u8 = 0x21;
+const STANDBY_OFFER: u8 = 0x30;
+const ENABLE_STANDBY: u8 = 0x31;
+const ENABLE_STANDBY_RESULT: u8 = 0x32;
+const STANDBY_JOB: u8 = 0x33;
+const SUBMIT_BLOCK_BATCH: u8 = 0x34;
+pub(super) const MAX_STANDBY_JOBS: u8 = 6;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
@@ -59,6 +65,30 @@ pub enum Message {
         message: String,
     },
     NewJob(Job),
+    StandbyOffer {
+        window: u8,
+        batch: bool,
+    },
+    EnableStandby {
+        channel_id: u32,
+        request_id: u32,
+        window: u8,
+        batch: bool,
+    },
+    EnableStandbyResult {
+        channel_id: u32,
+        request_id: u32,
+        accepted: bool,
+    },
+    StandbyJob {
+        job: Job,
+        replaces: [u8; 48],
+        batchable: bool,
+    },
+    SubmitBlockBatch {
+        channel_id: u32,
+        proofs: Vec<BlockProof>,
+    },
     /// Sent before the job it names; older miners skip the unknown type.
     SingleBlockJob {
         channel_id: u32,
@@ -100,6 +130,66 @@ pub struct Job {
     pub clean: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockProof {
+    pub sequence_number: u32,
+    pub job_id: [u8; 48],
+    pub nonce: [u8; 32],
+}
+
+impl Job {
+    fn write(&self, out: &mut Writer) -> Result<(), CodecError> {
+        out.u32(self.channel_id)
+            .array(&self.job_id)
+            .bytes64k(&self.header, "header")?
+            .array(&self.share_target)
+            .array(&self.target)
+            .u64(self.registration_height)
+            .str255(&self.network, "network")?
+            .bool(self.clean);
+        Ok(())
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            channel_id: input.u32()?,
+            job_id: input.array()?,
+            header: input.bytes64k()?,
+            share_target: input.array()?,
+            target: input.array()?,
+            registration_height: input.u64()?,
+            network: input.str255()?,
+            clean: input.bool()?,
+        })
+    }
+}
+
+fn standby_window(window: u8, batch: bool) -> Result<(), CodecError> {
+    if (1..=MAX_STANDBY_JOBS).contains(&window) && (!batch || window > 1) {
+        Ok(())
+    } else {
+        Err(CodecError::Malformed("standby window"))
+    }
+}
+
+fn batch_count(count: usize) -> Result<u8, CodecError> {
+    u8::try_from(count)
+        .ok()
+        .filter(|count| (2..=MAX_STANDBY_JOBS).contains(count))
+        .ok_or(CodecError::Malformed("block batch length"))
+}
+
+fn check_proof_order(proofs: &[BlockProof]) -> Result<(), CodecError> {
+    if proofs
+        .windows(2)
+        .all(|pair| pair[0].sequence_number < pair[1].sequence_number)
+    {
+        Ok(())
+    } else {
+        Err(CodecError::Malformed("block batch sequence"))
+    }
+}
+
 impl Message {
     const fn kind(&self) -> (u8, bool) {
         match self {
@@ -111,6 +201,11 @@ impl Message {
             Self::OpenChannelSuccess { .. } => (OPEN_CHANNEL_SUCCESS, false),
             Self::OpenChannelError { .. } => (OPEN_CHANNEL_ERROR, false),
             Self::NewJob(_) => (NEW_JOB, true),
+            Self::StandbyOffer { .. } => (STANDBY_OFFER, false),
+            Self::EnableStandby { .. } => (ENABLE_STANDBY, true),
+            Self::EnableStandbyResult { .. } => (ENABLE_STANDBY_RESULT, true),
+            Self::StandbyJob { .. } => (STANDBY_JOB, true),
+            Self::SubmitBlockBatch { .. } => (SUBMIT_BLOCK_BATCH, true),
             Self::SingleBlockJob { .. } => (SINGLE_BLOCK_JOB, true),
             Self::SubmitShare { .. } => (SUBMIT_SHARE, true),
             Self::SubmitSharesSuccess { .. } => (SUBMIT_SHARES_SUCCESS, true),
@@ -176,15 +271,47 @@ impl Message {
                     .u16(*code)
                     .str255(message, "error message")?;
             }
-            Self::NewJob(job) => {
-                out.u32(job.channel_id)
-                    .array(&job.job_id)
-                    .bytes64k(&job.header, "header")?
-                    .array(&job.share_target)
-                    .array(&job.target)
-                    .u64(job.registration_height)
-                    .str255(&job.network, "network")?
-                    .bool(job.clean);
+            Self::NewJob(job) => job.write(&mut out)?,
+            Self::StandbyOffer { window, batch } => {
+                standby_window(*window, *batch)?;
+                out.array(&[*window]).bool(*batch);
+            }
+            Self::EnableStandby {
+                channel_id,
+                request_id,
+                window,
+                batch,
+            } => {
+                standby_window(*window, *batch)?;
+                out.u32(*channel_id)
+                    .u32(*request_id)
+                    .array(&[*window])
+                    .bool(*batch);
+            }
+            Self::EnableStandbyResult {
+                channel_id,
+                request_id,
+                accepted,
+            } => {
+                out.u32(*channel_id).u32(*request_id).bool(*accepted);
+            }
+            Self::StandbyJob {
+                job,
+                replaces,
+                batchable,
+            } => {
+                job.write(&mut out)?;
+                out.array(replaces).bool(*batchable);
+            }
+            Self::SubmitBlockBatch { channel_id, proofs } => {
+                let count = batch_count(proofs.len())?;
+                check_proof_order(proofs)?;
+                out.u32(*channel_id).array(&[count]);
+                for proof in proofs {
+                    out.u32(proof.sequence_number)
+                        .array(&proof.job_id)
+                        .array(&proof.nonce);
+                }
             }
             Self::SingleBlockJob { channel_id, job_id } => {
                 out.u32(*channel_id).array(job_id);
@@ -284,17 +411,53 @@ impl Message {
                     message: input.str255()?,
                 })
             }),
-            NEW_JOB => read(payload, "job", |input| {
-                Ok(Self::NewJob(Job {
+            NEW_JOB => read(payload, "job", |input| Ok(Self::NewJob(Job::read(input)?))),
+            STANDBY_OFFER => read(payload, "standby offer", |input| {
+                let window = input.u8()?;
+                let batch = input.bool()?;
+                standby_window(window, batch)?;
+                Ok(Self::StandbyOffer { window, batch })
+            }),
+            ENABLE_STANDBY => read(payload, "enable standby", |input| {
+                let channel_id = input.u32()?;
+                let request_id = input.u32()?;
+                let window = input.u8()?;
+                let batch = input.bool()?;
+                standby_window(window, batch)?;
+                Ok(Self::EnableStandby {
+                    channel_id,
+                    request_id,
+                    window,
+                    batch,
+                })
+            }),
+            ENABLE_STANDBY_RESULT => read(payload, "enable standby result", |input| {
+                Ok(Self::EnableStandbyResult {
                     channel_id: input.u32()?,
-                    job_id: input.array()?,
-                    header: input.bytes64k()?,
-                    share_target: input.array()?,
-                    target: input.array()?,
-                    registration_height: input.u64()?,
-                    network: input.str255()?,
-                    clean: input.bool()?,
-                }))
+                    request_id: input.u32()?,
+                    accepted: input.bool()?,
+                })
+            }),
+            STANDBY_JOB => read(payload, "standby job", |input| {
+                Ok(Self::StandbyJob {
+                    job: Job::read(input)?,
+                    replaces: input.array()?,
+                    batchable: input.bool()?,
+                })
+            }),
+            SUBMIT_BLOCK_BATCH => read(payload, "block batch", |input| {
+                let channel_id = input.u32()?;
+                let count = batch_count(usize::from(input.u8()?))?;
+                let mut proofs = Vec::with_capacity(usize::from(count));
+                for _ in 0..count {
+                    proofs.push(BlockProof {
+                        sequence_number: input.u32()?,
+                        job_id: input.array()?,
+                        nonce: input.array()?,
+                    });
+                }
+                check_proof_order(&proofs)?;
+                Ok(Self::SubmitBlockBatch { channel_id, proofs })
             }),
             SINGLE_BLOCK_JOB => read(payload, "single block job", |input| {
                 Ok(Self::SingleBlockJob {

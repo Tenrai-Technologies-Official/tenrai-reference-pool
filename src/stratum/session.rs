@@ -257,9 +257,8 @@ where
             ClientMessage::EnableStandby { id, window, batch }
                 if self.ready()
                     && match &self.wire {
-                        Wire::V1(_) => true,
+                        Wire::V1(_) | Wire::V2(_) => true,
                         Wire::Web(_) => window.is_none() && !batch,
-                        Wire::V2(_) => false,
                     }
                     && self.standby.enable(window.unwrap_or(1), batch) =>
             {
@@ -334,6 +333,11 @@ where
         let mut result = serde_json::to_value(result)?;
         if matches!(&self.wire, Wire::V1(_) | Wire::Web(_)) {
             result["standby_v1"] = Value::Bool(true);
+        }
+        if matches!(&self.wire, Wire::V2(_)) {
+            result["standby_v2"] = Value::Bool(true);
+            result["standby_window"] = Value::from(MAX_STANDBY_WINDOW);
+            result["standby_batch_v2"] = Value::Bool(true);
         }
         if matches!(&self.wire, Wire::V1(_)) {
             result["standby_window"] = Value::from(MAX_STANDBY_WINDOW);

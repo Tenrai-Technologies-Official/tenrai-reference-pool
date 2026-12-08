@@ -161,7 +161,9 @@ where
     }
 
     fn transaction_standby_enabled(&self) -> bool {
-        self.standby.window >= 3 && self.mode == Mode::Pplns && matches!(&self.wire, Wire::V1(_))
+        self.standby.window >= 3
+            && self.mode == Mode::Pplns
+            && matches!(&self.wire, Wire::V1(_) | Wire::V2(_))
     }
 
     pub(in crate::stratum) fn refill_while_recording(

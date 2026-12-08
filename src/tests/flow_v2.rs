@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::stratum::{
-    protocol::{ClientMessage, JobNotice, ServerMessage},
+    protocol::{BlockSubmission, ClientMessage, JobNotice, ServerMessage},
     v2::{self, ClientCodec, ClientEvent},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -161,8 +161,7 @@ async fn text(url: String) -> Option<String> {
     client.get(url).send().await.ok()?.text().await.ok()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_v2_miner_mines_over_hybrid_tls_and_is_asked_back_on_stop() {
+async fn rig_v2() -> (Rig, u16, RootCertStore, PathBuf) {
     let dir = temp_path("v2-tls");
     std::fs::create_dir_all(&dir).unwrap();
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -179,9 +178,15 @@ async fn a_v2_miner_mines_over_hybrid_tls_and_is_asked_back_on_stop() {
         key.to_str().unwrap().into(),
     ])
     .await;
-    let (stop, pool) = start(&rig.config);
     let mut roots = RootCertStore::empty();
     roots.add(certified.cert.der().clone()).unwrap();
+    (rig, v2_port, roots, dir)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v2_miner_mines_over_hybrid_tls_and_is_asked_back_on_stop() {
+    let (rig, v2_port, roots, dir) = rig_v2().await;
+    let (stop, pool) = start(&rig.config);
     let miner = address(7);
 
     let mut v2 = V2Miner::connect(v2_port, roots).await;
@@ -233,14 +238,121 @@ async fn a_v2_miner_mines_over_hybrid_tls_and_is_asked_back_on_stop() {
         match v2.event().await {
             ClientEvent::Reconnect { host, port } => break (host, port),
             ClientEvent::Message(_) => {}
+            ClientEvent::Standby { .. } => panic!("a miner that did not opt in got a standby job"),
         }
     };
     assert_eq!(reconnect, (String::new(), 0));
     pool.await.unwrap().unwrap();
+    cleanup_v2(&rig, &dir);
+}
+
+fn cleanup_v2(rig: &Rig, dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
     for suffix in ["", "-wal", "-shm"] {
         let mut name = rig.database.as_os_str().to_owned();
         name.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(name));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_prepares_the_next_job_and_accepts_both_blocks_in_order() {
+    let (rig, v2_port, roots, dir) = rig_v2().await;
+    let (stop, pool) = start(&rig.config);
+    let mut miner = V2Miner::connect(v2_port, roots).await;
+    let subscribed = miner.login(&format!("{}.v2", address(8))).await;
+    assert_eq!(subscribed["standby_v2"], true);
+    assert_eq!(subscribed["standby_window"], 6);
+    assert_eq!(subscribed["standby_batch_v2"], true);
+    miner
+        .wire
+        .send(ClientMessage::EnableStandby {
+            id: json!(3),
+            window: Some(2),
+            batch: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(miner.answer(3).await, Ok(json!(true)));
+    let active = miner.job.clone().unwrap();
+
+    let mut header: [u8; HEADER_BYTES] = hex::decode(&active.header).unwrap().try_into().unwrap();
+    let target: [u8; 32] = hex::decode(&active.target).unwrap().try_into().unwrap();
+    let share: [u8; 32] = hex::decode(&active.share_target)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let hasher = hasher();
+    let nonce = (1_000_000..)
+        .map(|counter| miner.nonce(counter))
+        .find(|nonce| {
+            header[248..280].copy_from_slice(nonce);
+            let value = hasher.evaluate(&preimage(&header)).unwrap();
+            meets(&value, &share) && !meets(&value, &target)
+        })
+        .unwrap();
+    miner
+        .wire
+        .send(ClientMessage::Submit {
+            id: json!(4),
+            job_id: active.job_id.clone(),
+            nonce: hex::encode(nonce),
+        })
+        .await
+        .unwrap();
+
+    let mut share_accepted = false;
+    let mut successor = None;
+    while !share_accepted || successor.is_none() {
+        match miner.event().await {
+            ClientEvent::Message(ServerMessage::Response { id, outcome }) if id == json!(4) => {
+                assert_eq!(outcome, Ok(json!(true)));
+                share_accepted = true;
+            }
+            ClientEvent::Standby {
+                replaces,
+                job,
+                batchable,
+            } if replaces == active.job_id => {
+                assert!(batchable && job.single_block);
+                assert_eq!(job.registration_height, active.registration_height);
+                successor = Some(job);
+            }
+            _ => {}
+        }
+    }
+    assert!(rig.node.candidates().is_empty());
+    let successor = successor.unwrap();
+    let (first_nonce, first) =
+        block_proof(&serde_json::to_value(&active).unwrap(), &miner.prefix, 0);
+    let (second_nonce, second) =
+        block_proof(&serde_json::to_value(&successor).unwrap(), &miner.prefix, 0);
+    assert_ne!(first, second);
+
+    miner
+        .wire
+        .send(ClientMessage::SubmitBatch(vec![
+            BlockSubmission {
+                id: json!(5),
+                job_id: active.job_id,
+                nonce: hex::encode(first_nonce),
+            },
+            BlockSubmission {
+                id: json!(6),
+                job_id: successor.job_id,
+                nonce: hex::encode(second_nonce),
+            },
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(miner.answer(5).await, Ok(json!(true)));
+    assert_eq!(miner.answer(6).await, Ok(json!(true)));
+    until("both V2 blocks", async || {
+        let candidates = rig.node.candidates();
+        (candidates.contains(&first) && candidates.contains(&second)).then_some(())
+    })
+    .await;
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+    cleanup_v2(&rig, &dir);
 }

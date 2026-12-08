@@ -1,4 +1,4 @@
-use super::{CodecError, Message, PROTOCOL, frame::next_frame, unhex};
+use super::{CodecError, Job, Message, PROTOCOL, frame::next_frame, message::BlockProof, unhex};
 use crate::stratum::protocol::{ClientMessage, JobNotice, ServerMessage, SubscribeResult};
 use bytes::BytesMut;
 use serde_json::Value;
@@ -10,6 +10,11 @@ const MAX_OUTSTANDING: usize = 4_096;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientEvent {
     Message(ServerMessage),
+    Standby {
+        replaces: String,
+        job: JobNotice,
+        batchable: bool,
+    },
     /// The server asks the miner to connect again; empty host and port 0 mean the same server.
     Reconnect {
         host: String,
@@ -23,6 +28,9 @@ pub struct ClientCodec {
     subscribe: Value,
     authorize: Option<(u32, Value)>,
     channel: Option<u32>,
+    standby_offer: Option<(u8, bool)>,
+    standby_request: Option<(u32, u8, bool)>,
+    standby_enabled: Option<(u8, bool)>,
     outstanding: BTreeMap<u32, Value>,
     ready: VecDeque<ClientEvent>,
     single_block: Option<[u8; 48]>,
@@ -68,10 +76,7 @@ impl Encoder<ClientMessage> for ClientCodec {
                     .channel
                     .ok_or(CodecError::Malformed("share before the channel opened"))?;
                 let sequence_number = small(&id, "share id")?;
-                if self.outstanding.len() >= MAX_OUTSTANDING {
-                    self.outstanding.pop_first();
-                }
-                self.outstanding.insert(sequence_number, id);
+                self.track_submission(sequence_number, id);
                 Message::SubmitShare {
                     channel_id,
                     sequence_number,
@@ -79,9 +84,56 @@ impl Encoder<ClientMessage> for ClientCodec {
                     nonce: unhex(&nonce, "nonce")?,
                 }
             }
-            ClientMessage::EnableStandby { .. }
-            | ClientMessage::SubmitBatch(_)
-            | ClientMessage::Unknown { .. } => return Ok(()),
+            ClientMessage::EnableStandby { id, window, batch } => {
+                let channel_id = self
+                    .channel
+                    .ok_or(CodecError::Malformed("standby before the channel opened"))?;
+                let window = u8::try_from(window.unwrap_or(1))
+                    .map_err(|_| CodecError::Malformed("standby window"))?;
+                if !self
+                    .standby_offer
+                    .is_some_and(|(offered, batches)| window <= offered && (!batch || batches))
+                    || self.standby_request.is_some()
+                {
+                    return Err(CodecError::Malformed("standby was not offered"));
+                }
+                let request_id = small(&id, "standby request id")?;
+                Message::EnableStandby {
+                    channel_id,
+                    request_id,
+                    window,
+                    batch,
+                }
+                .encode(dst)?;
+                self.standby_request = Some((request_id, window, batch));
+                return Ok(());
+            }
+            ClientMessage::SubmitBatch(submissions) => {
+                let channel_id = self.channel.ok_or(CodecError::Malformed(
+                    "block batch before the channel opened",
+                ))?;
+                if !self.standby_enabled.is_some_and(|(window, batch)| {
+                    batch && submissions.len() <= usize::from(window)
+                }) {
+                    return Err(CodecError::Malformed("block batching was not enabled"));
+                }
+                let proofs = submissions
+                    .iter()
+                    .map(|proof| {
+                        Ok(BlockProof {
+                            sequence_number: small(&proof.id, "share id")?,
+                            job_id: unhex(&proof.job_id, "job id")?,
+                            nonce: unhex(&proof.nonce, "nonce")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, CodecError>>()?;
+                Message::SubmitBlockBatch { channel_id, proofs }.encode(dst)?;
+                for submission in submissions {
+                    self.track_submission(small(&submission.id, "share id")?, submission.id);
+                }
+                return Ok(());
+            }
+            ClientMessage::Unknown { .. } => return Ok(()),
         };
         message.encode(dst)
     }
@@ -109,6 +161,9 @@ impl Decoder for ClientCodec {
 impl ClientCodec {
     fn inbound(&mut self, message: Message) {
         match message {
+            Message::StandbyOffer { window, batch } if self.channel.is_none() => {
+                self.standby_offer = Some((window, batch));
+            }
             Message::SetupConnectionSuccess {
                 nonce_prefix,
                 pool_address,
@@ -124,7 +179,12 @@ impl ClientCodec {
                     spec_revision,
                     chain_id: hex::encode(chain_id),
                 };
-                let result = serde_json::to_value(result).expect("a subscribe result is JSON");
+                let mut result = serde_json::to_value(result).expect("a subscribe result is JSON");
+                if let Some((window, batch)) = self.standby_offer {
+                    result["standby_v2"] = Value::Bool(true);
+                    result["standby_window"] = Value::from(window);
+                    result["standby_batch_v2"] = Value::Bool(batch);
+                }
                 self.answer(self.subscribe.clone(), Ok(result));
             }
             Message::SetupConnectionError { code, message } => {
@@ -154,17 +214,34 @@ impl ClientCodec {
             Message::NewJob(job) if self.channel == Some(job.channel_id) => {
                 let single_block = self.single_block.take() == Some(job.job_id);
                 self.ready
-                    .push_back(ClientEvent::Message(ServerMessage::Notify(JobNotice {
-                        job_id: hex::encode(job.job_id),
-                        header: hex::encode(job.header),
-                        share_target: hex::encode(job.share_target),
-                        target: hex::encode(job.target),
-                        registration_height: job.registration_height,
-                        network: job.network,
-                        clean: job.clean,
+                    .push_back(ClientEvent::Message(ServerMessage::Notify(job_notice(
+                        job,
                         single_block,
-                        block_quota: None,
-                    })));
+                    ))));
+            }
+            Message::EnableStandbyResult {
+                channel_id,
+                request_id,
+                accepted,
+            } if self.channel == Some(channel_id) => {
+                if let Some((expected, window, batch)) = self.standby_request
+                    && expected == request_id
+                {
+                    self.standby_request = None;
+                    self.standby_enabled = accepted.then_some((window, batch));
+                    self.answer(Value::from(request_id), Ok(Value::Bool(accepted)));
+                }
+            }
+            Message::StandbyJob {
+                job,
+                replaces,
+                batchable,
+            } if self.channel == Some(job.channel_id) && self.standby_enabled.is_some() => {
+                self.ready.push_back(ClientEvent::Standby {
+                    replaces: hex::encode(replaces),
+                    job: job_notice(job, true),
+                    batchable,
+                });
             }
             Message::SetTarget {
                 channel_id,
@@ -178,8 +255,16 @@ impl ClientCodec {
             Message::SubmitSharesSuccess {
                 channel_id,
                 last_sequence_number,
-                ..
+                accepted,
             } if self.channel == Some(channel_id) => {
+                if accepted <= 1 {
+                    if accepted == 1
+                        && let Some(id) = self.outstanding.remove(&last_sequence_number)
+                    {
+                        self.answer(id, Ok(Value::Bool(true)));
+                    }
+                    return;
+                }
                 let accepted: Vec<_> = self
                     .outstanding
                     .range(..=last_sequence_number)
@@ -208,6 +293,13 @@ impl ClientCodec {
         }
     }
 
+    fn track_submission(&mut self, sequence_number: u32, id: Value) {
+        if self.outstanding.len() >= MAX_OUTSTANDING {
+            self.outstanding.pop_first();
+        }
+        self.outstanding.insert(sequence_number, id);
+    }
+
     fn request(&mut self, request_id: u32) -> Option<Value> {
         match self.authorize.take() {
             Some((expected, id)) if expected == request_id => Some(id),
@@ -224,6 +316,20 @@ impl ClientCodec {
                 id,
                 outcome,
             }));
+    }
+}
+
+fn job_notice(job: Job, single_block: bool) -> JobNotice {
+    JobNotice {
+        job_id: hex::encode(job.job_id),
+        header: hex::encode(job.header),
+        share_target: hex::encode(job.share_target),
+        target: hex::encode(job.target),
+        registration_height: job.registration_height,
+        network: job.network,
+        clean: job.clean,
+        single_block,
+        block_quota: None,
     }
 }
 
