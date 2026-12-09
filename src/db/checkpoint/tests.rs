@@ -220,3 +220,73 @@ async fn cancelled_async_readers_keep_the_physical_query_budget_until_work_reall
     worker.join().unwrap();
     assert!(finished.upgrade().is_none());
 }
+
+#[test]
+fn a_restart_lets_a_writer_that_never_pauses_start_its_wal_over() {
+    let path = crate::test_support::temp_path("checkpoint-restart").with_extension("sqlite");
+    let wal = path.with_extension("sqlite-wal");
+    let writer = db::connect(&path, false).unwrap();
+    let checkpoint = db::connect(&path, false).unwrap();
+    checkpoint.busy_timeout(Duration::ZERO).unwrap();
+    let reader = db::connect(&path, true).unwrap();
+    writer
+        .pragma_update(None, "journal_size_limit", 16_384)
+        .unwrap();
+    writer
+        .execute_batch("CREATE TABLE work (id INTEGER PRIMARY KEY, payload BLOB)")
+        .unwrap();
+    let size = || std::fs::metadata(&wal).unwrap().len();
+    // Under load the writer's next transaction is already open whenever a pass copies, so each
+    // commit lands behind frames the pass could not see and the WAL only grows.
+    let mut grown = size();
+    for id in 0..6 {
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute("INSERT INTO work VALUES(?1, zeroblob(16384))", [id])
+            .unwrap();
+        let (busy, frames, copied) = pass(&checkpoint, size(), u64::MAX).unwrap();
+        assert!(!busy && frames > 0 && frames == copied);
+        writer.execute_batch("COMMIT").unwrap();
+        assert!(size() > grown, "copying alone never lets this writer start over");
+        grown = size();
+    }
+    // A reader on an older snapshot keeps frames uncopied; no restart holds the writer for it.
+    reader.execute_batch("BEGIN").unwrap();
+    reader
+        .query_row("SELECT COUNT(*) FROM work", [], |row| row.get::<_, u64>(0))
+        .unwrap();
+    writer
+        .execute("INSERT INTO work VALUES(6, zeroblob(16384))", [])
+        .unwrap();
+    let (busy, frames, copied) = pass(&checkpoint, size(), 0).unwrap();
+    assert!(!busy && frames > copied);
+    reader.execute_batch("ROLLBACK").unwrap();
+    // A writer inside a transaction makes the restart give up after its wait.
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute("INSERT INTO work VALUES(7, zeroblob(16384))", [])
+        .unwrap();
+    let started = Instant::now();
+    let (busy, _, _) = pass(&checkpoint, size(), 0).unwrap();
+    assert!(busy);
+    assert!(started.elapsed() < 10 * RESTART_WAIT);
+    let timeout: i64 = checkpoint
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(timeout, 0);
+    writer.execute_batch("COMMIT").unwrap();
+    assert!(size() > grown);
+    // Between two commits it copies the rest, and the next commit starts the WAL over.
+    let (busy, frames, copied) = pass(&checkpoint, size(), 0).unwrap();
+    assert!(!busy && frames > 0 && frames == copied);
+    writer
+        .execute("INSERT INTO work VALUES(8, zeroblob(0))", [])
+        .unwrap();
+    assert!(size() <= 16_384);
+    let rows: u64 = reader
+        .query_row("SELECT COUNT(*) FROM work", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 9);
+    drop((reader, checkpoint, writer));
+    std::fs::remove_file(path).unwrap();
+}

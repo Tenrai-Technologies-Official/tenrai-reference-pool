@@ -13,6 +13,13 @@ use std::{
 const WAL_POLL: Duration = Duration::from_secs(1);
 const WAL_GROWTH_BYTES: u64 = 32 << 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
+/// A writer that commits without pause never finds every frame copied when it starts, so it never
+/// starts the WAL over. Past this size a restart waits for the writer once.
+const RESTART_ABOVE_BYTES: u64 = 256 << 20;
+/// How long a restart may hold the writer back while it copies the last frames and readers leave.
+const RESTART_WAIT: Duration = Duration::from_millis(100);
+const WAL_WARN_BYTES: u64 = 1 << 30;
+const WARN_EVERY: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct Schedule {
@@ -137,6 +144,7 @@ fn checkpoint(connection: Connection, wal: &Path, stop: Arc<Stop>) {
     let frame_bytes = page_bytes.saturating_add(24);
     let mut schedule = Schedule::default();
     let mut last_attempt = Instant::now();
+    let mut warned: Option<Instant> = None;
     loop {
         let requested = stop
             .requested
@@ -151,11 +159,18 @@ fn checkpoint(connection: Connection, wal: &Path, stop: Arc<Stop>) {
         }
         drop(requested);
         let bytes = fs::metadata(wal).map_or(schedule.bytes, |entry| entry.len());
+        if bytes >= WAL_WARN_BYTES && warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+            tracing::warn!(
+                "database WAL holds {} MiB; checkpoints could not start it over yet",
+                bytes >> 20
+            );
+            warned = Some(Instant::now());
+        }
         if !schedule.due(last_attempt.elapsed(), bytes) {
             continue;
         }
         let started = Instant::now();
-        let status = checkpoint_once(&connection);
+        let status = pass(&connection, bytes, RESTART_ABOVE_BYTES);
         last_attempt = Instant::now();
         schedule.record(bytes, frame_bytes, status.as_ref().ok().copied());
         let elapsed = last_attempt.duration_since(started);
@@ -175,11 +190,38 @@ fn checkpoint(connection: Connection, wal: &Path, stop: Arc<Stop>) {
     }
 }
 
+/// Copies without blocking anyone; once that caught up with a large WAL, a restart copies the few
+/// frames written meanwhile, so the writer's next commit starts the WAL over and trims it.
+fn pass(
+    connection: &Connection,
+    bytes: u64,
+    restart_above: u64,
+) -> rusqlite::Result<(bool, i64, i64)> {
+    let status = checkpoint_once(connection)?;
+    match status {
+        (false, frames, copied) if frames > 0 && frames == copied && bytes >= restart_above => {
+            restart_once(connection)
+        }
+        _ => Ok(status),
+    }
+}
+
 fn checkpoint_once(connection: &Connection) -> rusqlite::Result<(bool, i64, i64)> {
-    // Leave WAL recycling to the writer. TRUNCATE can hold its lock during disk sync.
+    // TRUNCATE can hold its lock during disk sync; the writer trims the WAL after a restart.
     connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })
+}
+
+/// Holds new commits back for at most `RESTART_WAIT` beyond the copy and its sync; a busy writer
+/// or a reader still on the WAL answers busy and the next pass tries again.
+fn restart_once(connection: &Connection) -> rusqlite::Result<(bool, i64, i64)> {
+    connection.busy_timeout(RESTART_WAIT)?;
+    let status = connection.query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    });
+    connection.busy_timeout(Duration::ZERO)?;
+    status
 }
 
 #[cfg(test)]
