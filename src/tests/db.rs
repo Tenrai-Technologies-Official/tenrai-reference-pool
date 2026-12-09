@@ -391,3 +391,46 @@ fn sqlite_runtime_is_patched_and_unsigned_money_and_heights_do_not_wrap() {
     drop(connection);
     remove(&path);
 }
+
+#[tokio::test]
+async fn background_reads_leave_the_request_readers_free() {
+    let (_writer, reader, path) = open_temp();
+    let background = reader.separate();
+    let mut releases = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..READERS {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        releases.push(release);
+        let background = background.clone();
+        held.push(tokio::spawn(async move {
+            background
+                .read(move |_| {
+                    let _ = wait.recv();
+                    Ok(())
+                })
+                .await
+        }));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while background.try_read(|_| Ok(())).await.is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background readers never filled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let answer: i64 = reader
+        .try_read(|connection| connection.query_row("SELECT 1", [], |row| row.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(answer, 1);
+
+    drop(releases);
+    for read in held {
+        read.await.unwrap().unwrap();
+    }
+    background.drain().await.unwrap();
+    reader.drain().await.unwrap();
+    remove(&path);
+}

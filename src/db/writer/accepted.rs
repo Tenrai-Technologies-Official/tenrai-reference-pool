@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::accepted::{AcceptanceError, AcceptedReceipt, AcceptedWork};
+use crate::db::accepted::{AcceptanceError, AcceptedReceipt, AcceptedWork, Committing};
 use std::sync::Arc;
 
 impl Writer {
@@ -9,13 +9,16 @@ impl Writer {
         &self,
         request: AcceptedWork,
     ) -> std::result::Result<AcceptedReceipt, AcceptanceError> {
-        self.accept_inner(request, None).await
+        self.admit(request, None)?
+            .await
+            .map_err(AcceptanceError::Unknown)
     }
-    pub(crate) async fn accept_claimed(
+    /// Queues verified work without waiting for its commit; `Busy` is decided here.
+    pub(crate) fn admit_claimed(
         &self,
         request: AcceptedWork,
         pending: Arc<crate::db::accepted::pending::WorkLease>,
-    ) -> std::result::Result<AcceptedReceipt, AcceptanceError> {
+    ) -> std::result::Result<Committing<AcceptedReceipt>, AcceptanceError> {
         let nonce = request.header[248..280]
             .try_into()
             .map_err(|_| AcceptanceError::Unknown("invalid canonical header".into()))?;
@@ -24,13 +27,13 @@ impl Writer {
                 "the proof intake lease changed its identity".into(),
             ));
         }
-        self.accept_inner(request, Some(pending)).await
+        self.admit(request, Some(pending))
     }
-    async fn accept_inner(
+    fn admit(
         &self,
         request: AcceptedWork,
         pending: Option<Arc<crate::db::accepted::pending::WorkLease>>,
-    ) -> std::result::Result<AcceptedReceipt, AcceptanceError> {
+    ) -> std::result::Result<Committing<AcceptedReceipt>, AcceptanceError> {
         let permit = Arc::new(
             Arc::clone(&self.accepting)
                 .try_acquire_owned()
@@ -45,16 +48,13 @@ impl Writer {
                 done,
             })
             .map_err(|_| AcceptanceError::Busy)?;
-        answer
-            .await
-            .map_err(|_| AcceptanceError::Unknown("writer reply unavailable".into()))?
-            .map_err(AcceptanceError::Unknown)
+        Ok(Committing(answer))
     }
 
-    pub(crate) async fn accept_batch(
+    pub(crate) fn admit_batch(
         &self,
         requests: Vec<(AcceptedWork, Arc<crate::db::accepted::pending::WorkLease>)>,
-    ) -> std::result::Result<Vec<AcceptedReceipt>, AcceptanceError> {
+    ) -> std::result::Result<Committing<Vec<AcceptedReceipt>>, AcceptanceError> {
         if !(1..=MAX_ACCEPT_BATCH).contains(&requests.len()) {
             return Err(AcceptanceError::Busy);
         }
@@ -81,10 +81,7 @@ impl Writer {
                 done,
             })
             .map_err(|_| AcceptanceError::Busy)?;
-        answer
-            .await
-            .map_err(|_| AcceptanceError::Unknown("writer reply unavailable".into()))?
-            .map_err(AcceptanceError::Unknown)
+        Ok(Committing(answer))
     }
     pub(crate) fn claim_work(
         &self,

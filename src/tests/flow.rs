@@ -851,3 +851,6 @@ mod standby_transactions;
 
 #[path = "flow/genesis.rs"]
 mod genesis;
+
+#[path = "flow/pipelining.rs"]
+mod pipelining;

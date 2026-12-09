@@ -21,6 +21,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -32,8 +33,11 @@ use tokio::{
 };
 
 mod empty_burst;
+mod receipts;
 mod standby;
 use empty_burst::{EmptyBurst, wait_for_burst_end};
+pub(super) use receipts::{Receipt, Recording, ShareReceipt};
+use receipts::{filler_changed, next_receipt};
 use standby::Standby;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -75,6 +79,9 @@ pub(super) struct Session<'a, S> {
     pub(super) judge: Judge,
     /// Valid work exempts the session from the shared verification budget.
     pub(super) proven: bool,
+    pub(super) receipts: VecDeque<Receipt>,
+    deferred: Option<ClientMessage>,
+    pub(super) recording: Option<Recording>,
     ended: Option<String>,
 }
 
@@ -150,6 +157,9 @@ where
                 .expect("a positive request budget"),
             judge: Judge::default(),
             proven: false,
+            receipts: VecDeque::new(),
+            deferred: None,
+            recording: None,
             ended: None,
         }
     }
@@ -172,7 +182,7 @@ where
                 opened + AUTH_TIMEOUT
             };
             let step = tokio::select! {
-                inbound = self.wire.next() => match inbound {
+                inbound = self.wire.next(), if self.reading() => match inbound {
                     Some(Ok(inbound)) => {
                         last_inbound = TokioInstant::now();
                         self.receive(inbound).await
@@ -180,9 +190,17 @@ where
                     Some(Err(error)) => Err(error),
                     None => break,
                 },
-                work = next_work(&mut self.pending_work) => self.assign(work).await,
+                outcome = next_receipt(&mut self.receipts) => {
+                    // Reading pauses while the queue is full; an answered share is activity too.
+                    last_inbound = TokioInstant::now();
+                    self.complete(outcome).await
+                }
+                work = next_work(&mut self.pending_work), if self.takes_work() => {
+                    self.take_work(work).await
+                }
                 work = next_work(&mut self.standby.pending) => self.assign_standby(work).await,
                 changed = self.filler.changed(), if filler_updates && self.ready()
+                    && self.recording.is_none()
                     && self.work.is_none() && self.pending_work.is_some() => {
                     if changed.is_ok() {
                         self.fill_current().await
@@ -191,8 +209,13 @@ where
                         Ok(())
                     }
                 }
-                _ = wait_for_burst_end(self.empty_burst.as_ref()) => self.finish_empty_burst().await,
+                changed = filler_changed(self.recording.as_mut().and_then(Recording::updates)),
+                    if self.switches_cut() => self.switch_cut(changed).await,
+                _ = wait_for_burst_end(self.empty_burst.as_ref()), if self.recording.is_none() => {
+                    self.finish_empty_burst().await
+                }
                 changed = heights.changed(), if height_updates
+                    && self.recording.is_none()
                     && self.pending_work.is_none()
                     && self.work.as_ref().is_some_and(|work| work.template.transactions == 0) => {
                     if changed.is_ok() {
@@ -209,35 +232,63 @@ where
                     ticked = now;
                     self.tick().await
                 }
-                _ = sleep_until(deadline) => {
+                _ = sleep_until(deadline), if self.receipts.is_empty() => {
                     self.ended = Some(if self.ready() { "idle" } else { "no login in time" }.into());
                     break;
                 }
                 _ = shutdown.changed() => {
-                    let _ = timeout(GOODBYE_TIMEOUT, self.wire.goodbye()).await;
+                    let _ = timeout(GOODBYE_TIMEOUT, async {
+                        if self.settle().await.is_ok() {
+                            let _ = self.wire.goodbye().await;
+                        }
+                    })
+                    .await;
                     self.ended = Some("the pool stops".into());
                     break;
                 }
+            };
+            let step = match step {
+                Ok(()) if self.receipts.is_empty() => match self.deferred.take() {
+                    Some(message) => self.handle(message).await,
+                    None => Ok(()),
+                },
+                step => step,
             };
             if let Err(error) = step {
                 self.ended = Some(format!("{error:#}"));
                 break;
             }
         }
+        self.release().await;
     }
 
     async fn receive(&mut self, inbound: Inbound) -> Result<()> {
         let message = match inbound {
-            Inbound::Junk(reason) => return Err(self.junk(&reason)),
-            _ if !self.requests.allow() => return Err(self.junk("sent requests too fast")),
+            Inbound::Junk(reason) => return self.refuse(&reason).await,
+            _ if !self.requests.allow() => return self.refuse("sent requests too fast").await,
             Inbound::Control => return Ok(()),
             Inbound::Line(line) if line.trim().is_empty() => return Ok(()),
             Inbound::Line(line) => match ClientMessage::parse(&line) {
                 Ok(message) => message,
-                Err(_) => return Err(self.junk("sent a malformed request")),
+                Err(_) => return self.refuse("sent a malformed request").await,
             },
             Inbound::Message(message) => message,
         };
+        if self.waits(&message) {
+            self.deferred = Some(message);
+            return Ok(());
+        }
+        self.handle(message).await
+    }
+
+    /// Committed work is answered before a protocol violation closes the session.
+    async fn refuse(&mut self, reason: &str) -> Result<()> {
+        let error = self.junk(reason);
+        self.settle().await?;
+        Err(error)
+    }
+
+    async fn handle(&mut self, message: ClientMessage) -> Result<()> {
         match message {
             ClientMessage::Subscribe {
                 id,
@@ -504,7 +555,7 @@ where
     }
 
     async fn tick(&mut self) -> Result<()> {
-        if !self.ready() {
+        if !self.ready() || self.recording.is_some() {
             return Ok(());
         }
         self.jobs.prune(self.hub.registration_height());

@@ -1,6 +1,8 @@
 //! Work templates and epoch datasets.
 
+mod backoff;
 mod lifetime;
+use backoff::Backoff;
 use lifetime::{BuildLifetime, SourceControl};
 
 use crate::{
@@ -11,7 +13,7 @@ use crate::{
     stats::Stats,
 };
 use anyhow::{Context, Result, anyhow};
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use reqwest::StatusCode;
 use std::future::Future;
 use std::{
@@ -40,6 +42,8 @@ const SPARE_MEMORY_BYTES: u64 = 512 << 20;
 const DATASET_RETRY: Duration = Duration::from_secs(60);
 const MAX_TRANSACTIONS: usize = 64;
 const MAX_ACTIVE_LEASES_BEFORE_STANDBY: u8 = 3;
+/// Template requests in flight at once; more than one only while miners wait for leased work.
+const MAX_ORDINARY_FETCHES: usize = 3;
 const LEASE_PROBE_TIMEOUT: Duration = Duration::from_millis(60);
 const LEASE_PROBE_SPACING: Duration = Duration::from_millis(125);
 const MAX_OPTIONAL_LEASES: usize = 32;
@@ -176,8 +180,9 @@ impl WorkSource {
             shared: None,
             outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
             sync_progress: None,
-            retry_at: None,
-            short_retries: 0,
+            leased_retry: Backoff::default(),
+            empty_retry: Backoff::default(),
+            leased_fetches: 0,
             filler: filler.clone(),
             filler_due: true,
             optional_leases: OptionalLeases::default(),
@@ -289,8 +294,9 @@ struct Source {
     shared: Option<SharedEmpty>,
     outage: NodeOutage,
     sync_progress: Option<(Instant, String)>,
-    retry_at: Option<Instant>,
-    short_retries: u8,
+    leased_retry: Backoff,
+    empty_retry: Backoff,
+    leased_fetches: usize,
     filler: Filler,
     filler_due: bool,
     optional_leases: OptionalLeases,
@@ -310,7 +316,7 @@ impl Source {
         let mut heights = self.heights.subscribe();
         let mut probe = None;
         let mut refill = None;
-        let mut ordinary = None;
+        let mut ordinary = FuturesUnordered::new();
         let mut last_refill_height = None;
         let mut sync_check: Option<SyncCheck> = None;
         loop {
@@ -329,17 +335,24 @@ impl Source {
                     self.active_leases_since_empty = 0;
                 }
                 _ = ticker.tick(), if !self.pending.is_empty() || self.filler_due => {
-                    if ordinary.is_none() && !self.pending.is_empty() {
-                        ordinary = self.serve(&mut probe, refill.is_some());
+                    if ordinary.is_empty()
+                        && !self.pending.is_empty()
+                        && let Some(fetch) = self.serve(&mut probe, refill.is_some())
+                    {
+                        ordinary.push(fetch);
                     }
-                    if ordinary.is_none() && refill.is_none() && probe.is_none() {
+                    while ordinary.len() < MAX_ORDINARY_FETCHES
+                        && let Some(fetch) = self.serve_waiting()
+                    {
+                        ordinary.push(fetch);
+                    }
+                    if ordinary.is_empty() && refill.is_none() && probe.is_none() {
                         refill = self.start_refill(&mut last_refill_height);
                     }
                 }
-                (selection, result) = next_result(&mut ordinary) => {
-                    ordinary = None;
+                Some((selection, result)) = ordinary.next(), if !ordinary.is_empty() => {
                     self.finish_fetch(selection, result);
-                    if refill.is_none() && probe.is_none() {
+                    if ordinary.is_empty() && refill.is_none() && probe.is_none() {
                         refill = self.start_refill(&mut last_refill_height);
                     }
                 }
@@ -390,9 +403,6 @@ impl Source {
     }
 
     fn serve(&mut self, probe: &mut Option<LeaseProbe>, refilling: bool) -> Option<OrdinaryFetch> {
-        if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return None;
-        }
         let height = *self.heights.borrow();
         self.pending.retain(|request| {
             !request.reply.is_closed()
@@ -424,23 +434,64 @@ impl Source {
         if !active
             && !request_transactions
             && !self.filler_due
-            && self.retry_at.is_none()
+            && self.leased_retry.clear()
             && let Some(started) = self.probe(height)
         {
             *probe = Some(started);
             return None;
         }
-        let pending = self.fetch(if request_transactions {
+        if self.retry(request_transactions).waiting(Instant::now()) {
+            return None;
+        }
+        Some(self.start_fetch(FetchSelection {
+            request_transactions,
+            reserve_for_standby,
+            standby,
+        }))
+    }
+
+    /// Another leased request while more miners wait for work than leased requests run.
+    fn serve_waiting(&mut self) -> Option<OrdinaryFetch> {
+        let waiting = self
+            .pending
+            .iter()
+            .filter(|request| request.standby.is_none() && !request.reply.is_closed())
+            .count();
+        if waiting <= self.leased_fetches || self.leased_retry.waiting(Instant::now()) {
+            return None;
+        }
+        let standby = self.pending.iter().any(|request| request.standby.is_some());
+        Some(self.start_fetch(FetchSelection {
+            request_transactions: true,
+            reserve_for_standby: false,
+            standby,
+        }))
+    }
+
+    fn start_fetch(&mut self, selection: FetchSelection) -> OrdinaryFetch {
+        self.leased_fetches += usize::from(selection.request_transactions);
+        let pending = self.fetch(if selection.request_transactions {
             MAX_TRANSACTIONS
         } else {
             0
         });
-        let selection = FetchSelection {
-            request_transactions,
-            reserve_for_standby,
-            standby,
-        };
-        Some(Box::pin(async move { (selection, pending.await) }))
+        Box::pin(async move { (selection, pending.await) })
+    }
+
+    const fn retry(&self, transactions: bool) -> &Backoff {
+        if transactions {
+            &self.leased_retry
+        } else {
+            &self.empty_retry
+        }
+    }
+
+    const fn retry_mut(&mut self, transactions: bool) -> &mut Backoff {
+        if transactions {
+            &mut self.leased_retry
+        } else {
+            &mut self.empty_retry
+        }
     }
 
     fn finish_fetch(&mut self, selection: FetchSelection, result: Result<Arc<Work>>) {
@@ -449,14 +500,16 @@ impl Source {
             reserve_for_standby,
             standby,
         } = selection;
+        self.leased_fetches = self
+            .leased_fetches
+            .saturating_sub(usize::from(request_transactions));
         match result {
             Ok(work) => {
                 let height = work.template.height();
                 if height < *self.heights.borrow() || work.fetched.elapsed() >= TEMPLATE_LEASE {
                     return;
                 }
-                self.retry_at = None;
-                self.short_retries = 0;
+                self.retry_mut(request_transactions).succeeded();
                 if let Some(failed) = self.outage.recovered() {
                     tracing::info!("miners get new work again after {}", waited(failed));
                 }
@@ -512,9 +565,19 @@ impl Source {
                 }
             }
             Err(error) => {
-                let retry = template_retry_delay(&error, &mut self.short_retries);
-                self.retry_at = Some(Instant::now() + retry);
+                let (pause, first) = self
+                    .retry_mut(request_transactions)
+                    .failed(&error, Instant::now());
                 match self.outage.failed() {
+                    Outage::Brief if first && !node_busy(&error) => tracing::info!(
+                        "no {} template from the node, retrying that kind in {} ms: {error:#}",
+                        if request_transactions {
+                            "leased"
+                        } else {
+                            "empty"
+                        },
+                        pause.as_millis()
+                    ),
                     Outage::Brief | Outage::Quiet => {
                         tracing::debug!("no work from the node: {error:#}");
                     }
@@ -631,7 +694,7 @@ impl Source {
 
     /// Fetch one empty template per height while leasing transaction templates.
     fn refill(&self, height: u64) -> Option<EmptyRefill> {
-        if self.outage.is_paused() || self.retry_at.is_some_and(|at| Instant::now() < at) {
+        if self.outage.is_paused() || self.empty_retry.waiting(Instant::now()) {
             return None;
         }
         let epoch = epoch_for(height.checked_add(1)?)?;
@@ -796,14 +859,16 @@ fn progress(status: &SyncStatus) -> String {
     )
 }
 
+fn node_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<NodeError>(),
+        Some(NodeError::Status { status: StatusCode::SERVICE_UNAVAILABLE, message })
+            if message == "the node is busy; retry shortly"
+    )
+}
+
 fn template_retry_delay(error: &anyhow::Error, short_retries: &mut u8) -> Duration {
-    if *short_retries < MAX_SHORT_TEMPLATE_RETRIES
-        && matches!(
-            error.downcast_ref::<NodeError>(),
-            Some(NodeError::Status { status: StatusCode::SERVICE_UNAVAILABLE, message })
-                if message == "the node is busy; retry shortly"
-        )
-    {
+    if *short_retries < MAX_SHORT_TEMPLATE_RETRIES && node_busy(error) {
         *short_retries += 1;
         NODE_BUSY_RETRY * u32::from(*short_retries)
     } else {

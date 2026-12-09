@@ -1,10 +1,11 @@
-use super::{Job, PreparedJob, Session, Wire};
+use super::{PreparedJob, Session, Wire};
 use crate::{
     chain::Hash384,
     db::accepted::{AcceptanceError, AcceptedReceipt},
     stats::WorkerKey,
     stratum::{
         protocol::{BlockSubmission, RejectReason, ServerMessage},
+        session::{Receipt, Recording, receipts::BatchReceipt},
         submit::Accepted,
     },
 };
@@ -48,6 +49,7 @@ where
         if overflow.is_empty() {
             return Ok(());
         }
+        self.settle().await?;
         self.reject_batch(overflow, RejectReason::RateLimited)
             .await?;
         Err(self.junk("sent requests too fast"))
@@ -84,10 +86,7 @@ where
                     retargeted,
                 )
                 .await?;
-                for proof in submissions {
-                    self.submit(proof.id, &proof.job_id, &proof.nonce).await?;
-                }
-                return Ok(());
+                return self.submit_in_order(submissions).await;
             }
         };
         let mut checked = vec![first];
@@ -152,6 +151,10 @@ where
         } else {
             self.record_batch(key, checked, retargeted).await?;
         }
+        let remaining: Vec<_> = submissions.collect();
+        if !superseded.is_empty() || failed.is_some() || !remaining.is_empty() {
+            self.settle().await?;
+        }
         self.reject_batch(
             superseded.into_iter().map(|proof| proof.submission),
             RejectReason::StaleJob,
@@ -161,7 +164,7 @@ where
             self.finish_single_submit(proof.id, &proof.job_id, &proof.nonce, Err(reason), false)
                 .await?;
         }
-        self.reject_batch(submissions, RejectReason::StaleJob).await
+        self.reject_batch(remaining, RejectReason::StaleJob).await
     }
 
     fn batch_successor(&self, next: &PreparedJob, parent: Hash384, job_id: &str) -> bool {
@@ -175,7 +178,17 @@ where
         first: BlockSubmission,
         remaining: impl IntoIterator<Item = BlockSubmission>,
     ) -> Result<()> {
-        for proof in std::iter::once(first).chain(remaining) {
+        self.submit_in_order(std::iter::once(first).chain(remaining))
+            .await
+    }
+
+    /// Each proof is checked after the previous one is answered, so a successor is promoted first.
+    async fn submit_in_order(
+        &mut self,
+        proofs: impl IntoIterator<Item = BlockSubmission>,
+    ) -> Result<()> {
+        for proof in proofs {
+            self.settle().await?;
             self.submit(proof.id, &proof.job_id, &proof.nonce).await?;
         }
         Ok(())
@@ -203,16 +216,8 @@ where
                 )
             })
             .unzip();
-        let hub = self.hub;
-        let recorded = async {
-            let receipts = hub.writer.accept_batch(work).await?;
-            for ((_, job), receipt) in jobs.iter().zip(&receipts) {
-                hub.record_committed(key, Some(job.work.template.network_difficulty()), receipt);
-            }
-            Ok(receipts)
-        };
-        let receipts = match self.record_with_standby(recorded, updates, None).await? {
-            Ok(receipts) => receipts,
+        let committing = match self.hub.writer.admit_batch(work) {
+            Ok(committing) => committing,
             Err(AcceptanceError::Busy) => {
                 self.jobs.release(first_job, first_nonce);
                 let mut proofs = jobs.into_iter().map(|(proof, _)| proof);
@@ -223,15 +228,25 @@ where
                 bail!("batch outcome unknown; reconnect and retry the same proofs: {error}");
             }
         };
-        self.finish_batch(jobs, receipts, retargeted).await
+        self.recording = Some(Recording::new(updates, false));
+        let batch = BatchReceipt {
+            key: key.clone(),
+            jobs,
+            retargeted,
+        };
+        self.receipts
+            .push_back(Receipt::Batch(committing, Box::new(batch)));
+        Ok(())
     }
 
-    async fn finish_batch(
+    pub(in crate::stratum::session) async fn finish_batch(
         &mut self,
-        jobs: Vec<(BlockSubmission, Job)>,
+        batch: BatchReceipt,
         receipts: Vec<AcceptedReceipt>,
-        retargeted: bool,
     ) -> Result<()> {
+        let BatchReceipt {
+            jobs, retargeted, ..
+        } = batch;
         let count = receipts.len();
         let mut jobs = jobs.into_iter();
         for (index, receipt) in receipts.into_iter().enumerate() {

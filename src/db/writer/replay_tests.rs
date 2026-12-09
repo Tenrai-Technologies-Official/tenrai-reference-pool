@@ -200,7 +200,7 @@ async fn only_committed_fresh_blocks_wake_their_outbox_slot() {
     assert!(!writer.wait_for_outbox(1, CANDIDATE_WORKERS, quiet).await);
     assert!(
         reader
-            .read(|c| read::fresh_payloads(c, 1, CANDIDATE_WORKERS, 11))
+            .read(|c| read::fresh_payloads(c, 1, CANDIDATE_WORKERS, 11, &[]))
             .await
             .unwrap()
             .is_empty()
@@ -217,7 +217,7 @@ async fn only_committed_fresh_blocks_wake_their_outbox_slot() {
         committed_at.elapsed()
     );
     let page = reader
-        .read(|c| read::fresh_payloads(c, 1, CANDIDATE_WORKERS, 11))
+        .read(|c| read::fresh_payloads(c, 1, CANDIDATE_WORKERS, 11, &[]))
         .await
         .unwrap();
     assert_eq!(

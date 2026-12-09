@@ -52,8 +52,9 @@ fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
         shared: None,
         outage: NodeOutage::new(NODE_PATIENCE, WAIT_REMINDER),
         sync_progress: None,
-        retry_at: None,
-        short_retries: 0,
+        leased_retry: Backoff::default(),
+        empty_retry: Backoff::default(),
+        leased_fetches: 0,
         filler: watch::channel(None).0,
         filler_due: true,
         optional_leases: OptionalLeases::default(),
@@ -596,3 +597,6 @@ async fn a_pending_empty_refill_allows_active_work_and_discards_an_old_height() 
     assert!(!another_refill);
     eprintln!("active work with refill held: {} ms", elapsed.as_millis());
 }
+
+#[path = "fetches.rs"]
+mod fetches;

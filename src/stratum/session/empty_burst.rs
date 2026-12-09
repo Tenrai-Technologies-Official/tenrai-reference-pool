@@ -1,7 +1,7 @@
-use super::{Job, Session, TokioInstant, Work, standby::BurstStandby};
+use super::{Job, Receipt, Recording, Session, TokioInstant, Work, receipts::BurstReceipt};
 use crate::{
     chain::Hash384,
-    db::accepted::AcceptanceError,
+    db::accepted::{AcceptanceError, AcceptedReceipt},
     stratum::{
         protocol::{RejectReason, ServerMessage},
         submit::Accepted,
@@ -179,40 +179,24 @@ where
         }
         let template = accepted.job.work.template.id;
         let prefetched = first && fresh && !retargeted && self.request_replacement(template);
-        let standby = self
-            .empty_burst
-            .as_ref()
-            .filter(|_| {
-                !first && !retargeted && self.standby.batches() && !self.standby.has_prepared()
-            })
-            .and_then(|burst| {
-                burst
-                    .replacement
-                    .clone()
-                    .map(BurstStandby::Ready)
-                    .or_else(|| {
-                        self.pending_work
-                            .as_ref()
-                            .map(|_| BurstStandby::PendingReplacement)
-                    })
-            });
+        let offered = self.empty_burst.as_ref().filter(|_| {
+            !first && !retargeted && self.standby.batches() && !self.standby.has_prepared()
+        });
+        let ready = offered.and_then(|burst| burst.replacement.clone());
+        let late = offered.is_some() && ready.is_none() && self.pending_work.is_some();
         let updates = self.filler_while_recording(&accepted.job, true, retargeted);
         let request = self.accepted_work(&accepted, &key);
-        let hub = self.hub;
-        let recorded = hub.record_share(request, accepted.pending);
-        let result = if updates.is_some() || standby.is_some() {
-            self.record_with_standby(recorded, updates, standby).await?
-        } else {
-            recorded.await
-        };
-        let switched_cut = self.current_job != Some(accepted.job.id);
-        if switched_cut {
-            self.cancel_replacement();
-        }
-        let receipt = match result {
-            Ok(receipt) => receipt,
+        let Accepted {
+            job,
+            header,
+            pending,
+            ..
+        } = accepted;
+        let committing = match self.hub.writer.admit_claimed(request, pending) {
+            Ok(committing) => committing,
             Err(AcceptanceError::Busy) => {
-                if prefetched {
+                let switched_cut = self.current_job != Some(job.id);
+                if switched_cut || prefetched {
                     self.cancel_replacement();
                 }
                 if !first && self.standby.has_prepared() {
@@ -226,10 +210,8 @@ where
                     }
                     self.request_standby();
                 }
-                let nonce = accepted.header[248..280]
-                    .try_into()
-                    .expect("fixed work header");
-                self.jobs.release(accepted.job.id, nonce);
+                let nonce = header[248..280].try_into().expect("fixed work header");
+                self.jobs.release(job.id, nonce);
                 return self
                     .send(ServerMessage::reject(id, RejectReason::RateLimited))
                     .await;
@@ -238,9 +220,43 @@ where
                 bail!("share outcome unknown; reconnect and retry the same proof: {error}");
             }
         };
+        self.recording = Some(Recording::new(updates, late));
+        let burst = BurstReceipt {
+            id,
+            key,
+            job,
+            first,
+            prefetched,
+            retargeted,
+        };
+        self.receipts
+            .push_back(Receipt::Burst(committing, Box::new(burst)));
+        if let Some(work) = ready {
+            self.assign_standby(Ok(work)).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_burst(
+        &mut self,
+        burst: BurstReceipt,
+        receipt: AcceptedReceipt,
+    ) -> Result<()> {
+        let BurstReceipt {
+            id,
+            job,
+            first,
+            prefetched,
+            retargeted,
+            ..
+        } = burst;
+        let switched_cut = self.current_job != Some(job.id);
+        if switched_cut {
+            self.cancel_replacement();
+        }
         self.note_receipt(&receipt);
         self.hub.stats.protocol_share(self.protocol, None);
-        self.spent_empty = Some(template);
+        self.spent_empty = Some(job.work.template.id);
         self.send(ServerMessage::reply(id, Value::Bool(true)))
             .await?;
         if switched_cut {
@@ -251,11 +267,10 @@ where
         if !first && retargeted && self.standby.has_prepared() {
             self.standby.discard();
         }
-        let keep = prefetched && receipt.fresh && self.burst_is_current(&accepted.job);
-        let burst = self
-            .empty_burst
-            .as_mut()
-            .expect("the current burst was checked");
+        let keep = prefetched && receipt.fresh && self.burst_is_current(&job);
+        let Some(burst) = self.empty_burst.as_mut() else {
+            return Ok(());
+        };
         burst.first_committed = true;
         if keep {
             burst.deadline = burst

@@ -1,7 +1,7 @@
 use super::{
     jobs::Job,
     protocol::{RejectReason, ServerMessage},
-    session::Session,
+    session::{Receipt, Recording, Session, ShareReceipt},
 };
 use crate::{
     chain::{Hash384, domain_hash},
@@ -49,6 +49,7 @@ where
             .await
     }
 
+    /// Queues an accepted share for its commit; the answer follows once it is durable.
     pub(super) async fn finish_single_submit(
         &mut self,
         id: Value,
@@ -60,119 +61,168 @@ where
         let Some(key) = self.miner.as_ref().map(|miner| miner.key.clone()) else {
             return Ok(());
         };
-        let mut promoted = false;
-        match checked {
-            Ok(accepted) => {
-                if accepted.block && self.is_empty_burst_job(accepted.job.id) {
-                    return self.record_empty_burst(id, accepted, retargeted).await;
-                }
-                let template = &accepted.job.work.template;
-                let (refill, armed_for_block) =
-                    self.refill_while_recording(&accepted.job, accepted.block, retargeted);
-                let delivered = if accepted.block && !refill {
-                    self.take_delivered_standby(accepted.job.id)
-                } else {
-                    None
-                };
-                let prefetched = accepted.block
-                    && !refill
-                    && delivered.is_none()
-                    && self.request_replacement(template.id);
-                let updates =
-                    self.filler_while_recording(&accepted.job, accepted.block, retargeted);
-                let request = self.accepted_work(&accepted, &key);
-                let hub = self.hub;
-                let recorded = hub.record_share(request, accepted.pending);
-                let receipt = if refill || updates.is_some() {
-                    self.record_with_standby(recorded, updates, None).await?
-                } else {
-                    recorded.await
-                };
-                if prefetched && receipt.is_err() {
+        let accepted = match checked {
+            Ok(accepted) => accepted,
+            Err(reason) => {
+                return self
+                    .refuse_share(&key, id, job_id, nonce, reason, retargeted)
+                    .await;
+            }
+        };
+        if accepted.block {
+            // A block's successors are chosen only after the earlier answers, as before.
+            self.settle().await?;
+            if self.is_empty_burst_job(accepted.job.id) {
+                return self.record_empty_burst(id, accepted, retargeted).await;
+            }
+        }
+        let (refill, armed_for_block) =
+            self.refill_while_recording(&accepted.job, accepted.block, retargeted);
+        let delivered = if accepted.block && !refill {
+            self.take_delivered_standby(accepted.job.id)
+        } else {
+            None
+        };
+        let prefetched = accepted.block
+            && !refill
+            && delivered.is_none()
+            && self.request_replacement(accepted.job.work.template.id);
+        let updates = self.filler_while_recording(&accepted.job, accepted.block, retargeted);
+        let request = self.accepted_work(&accepted, &key);
+        let Accepted {
+            job,
+            header,
+            block,
+            pending,
+        } = accepted;
+        let committing = match self.hub.writer.admit_claimed(request, pending) {
+            Ok(committing) => committing,
+            Err(AcceptanceError::Busy) => {
+                if prefetched {
                     self.cancel_replacement();
                 }
-                let receipt = match receipt {
-                    Ok(receipt) => receipt,
-                    Err(AcceptanceError::Busy) => {
-                        let nonce = accepted.header[248..280]
-                            .try_into()
-                            .expect("fixed work header");
-                        self.jobs.release(accepted.job.id, nonce);
-                        self.send(ServerMessage::reject(id, RejectReason::RateLimited))
-                            .await?;
-                        self.reissue_after_standby_failure(accepted.job.id).await?;
-                        return Ok(());
-                    }
-                    Err(AcceptanceError::Unknown(error)) => {
-                        bail!("share outcome unknown; reconnect and retry the same proof: {error}")
-                    }
-                };
-                self.note_receipt(&receipt);
-                let mut retired = false;
-                let notice = if accepted.block {
-                    let (template_id, leased) = (template.id, template.transactions > 0);
-                    if !leased {
-                        self.spent_empty = Some(template_id);
-                    }
-                    let delivered = if refill {
-                        self.take_delivered_standby(accepted.job.id)
-                    } else {
-                        delivered
-                    };
-                    let notice =
-                        self.promote_standby(template_id, accepted.job.id, delivered, false);
-                    promoted = notice.is_some();
-                    retired = !promoted && self.retire(template_id);
-                    notice
-                } else {
-                    None
-                };
-                self.hub.stats.protocol_share(self.protocol, None);
-                self.send(ServerMessage::reply(id, Value::Bool(true)))
+                self.settle().await?;
+                let nonce = header[248..280].try_into().expect("fixed work header");
+                self.jobs.release(job.id, nonce);
+                self.send(ServerMessage::reject(id, RejectReason::RateLimited))
                     .await?;
-                if let Some(notice) = notice {
-                    self.send(ServerMessage::Notify(notice)).await?;
-                    if receipt.fresh && !retargeted && !armed_for_block {
-                        self.arm_transaction_standby();
-                    }
-                } else if retired {
-                    self.fill().await?;
-                } else if !accepted.block && receipt.fresh && !retargeted {
-                    self.arm_standby(&accepted.job);
+                return self.reissue_after_standby_failure(job.id).await;
+            }
+            Err(AcceptanceError::Unknown(error)) => {
+                bail!("share outcome unknown; reconnect and retry the same proof: {error}")
+            }
+        };
+        if block {
+            self.recording = Some(Recording::new(updates, false));
+        }
+        let share = ShareReceipt {
+            id,
+            key,
+            job,
+            block,
+            retargeted,
+            refill,
+            armed_for_block,
+            delivered,
+        };
+        self.receipts
+            .push_back(Receipt::Share(committing, Box::new(share)));
+        Ok(())
+    }
+
+    async fn refuse_share(
+        &mut self,
+        key: &WorkerKey,
+        id: Value,
+        job_id: &str,
+        nonce: &str,
+        reason: RejectReason,
+        retargeted: bool,
+    ) -> Result<()> {
+        self.settle().await?;
+        if matches!(
+            reason,
+            RejectReason::StaleJob | RejectReason::Duplicate | RejectReason::Malformed
+        ) && let (Some(job), Ok(bytes)) = (Hash384::from_hex(job_id), hex::decode(nonce))
+            && let Ok(nonce) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            match self
+                .hub
+                .writer
+                .replay_work(job, nonce, key.address.clone())
+                .await
+            {
+                Ok(ReplayReceipt::Committed(_)) => {
+                    return self.send(ServerMessage::reply(id, Value::Bool(true))).await;
+                }
+                Ok(ReplayReceipt::Absent) => {}
+                Ok(ReplayReceipt::UnknownPending) => {
+                    bail!("the original proof is still physically pending; share outcome unknown")
+                }
+                Err(error) => {
+                    bail!("receipt lookup unavailable; share outcome unknown: {error:#}")
                 }
             }
-            Err(reason) => {
-                if matches!(
-                    reason,
-                    RejectReason::StaleJob | RejectReason::Duplicate | RejectReason::Malformed
-                ) && let (Some(job), Ok(bytes)) = (Hash384::from_hex(job_id), hex::decode(nonce))
-                    && let Ok(nonce) = <[u8; 32]>::try_from(bytes.as_slice())
-                {
-                    match self
-                        .hub
-                        .writer
-                        .replay_work(job, nonce, key.address.clone())
-                        .await
-                    {
-                        Ok(ReplayReceipt::Committed(_)) => {
-                            self.send(ServerMessage::reply(id, Value::Bool(true)))
-                                .await?;
-                            return Ok(());
-                        }
-                        Ok(ReplayReceipt::Absent) => {}
-                        Ok(ReplayReceipt::UnknownPending) => bail!(
-                            "the original proof is still physically pending; share outcome unknown"
-                        ),
-                        Err(error) => {
-                            bail!("receipt lookup unavailable; share outcome unknown: {error:#}")
-                        }
-                    }
-                }
-                self.respond_rejected(&key, id, job_id, reason).await?;
-                if let Some(job_id) = Hash384::from_hex(job_id) {
-                    self.reissue_after_standby_failure(job_id).await?;
-                }
+        }
+        self.respond_rejected(key, id, job_id, reason).await?;
+        if let Some(job_id) = Hash384::from_hex(job_id) {
+            self.reissue_after_standby_failure(job_id).await?;
+        }
+        if retargeted {
+            self.reissue().await?;
+        }
+        Ok(())
+    }
+
+    /// Answers a share once its commit succeeded and, for a block, hands over its successor.
+    pub(super) async fn finish_share(
+        &mut self,
+        share: ShareReceipt,
+        receipt: AcceptedReceipt,
+    ) -> Result<()> {
+        let ShareReceipt {
+            id,
+            job,
+            block,
+            retargeted,
+            refill,
+            armed_for_block,
+            delivered,
+            ..
+        } = share;
+        self.note_receipt(&receipt);
+        let template = &job.work.template;
+        let mut promoted = false;
+        let mut retired = false;
+        let notice = if block {
+            let (template_id, leased) = (template.id, template.transactions > 0);
+            if !leased {
+                self.spent_empty = Some(template_id);
             }
+            let delivered = if refill {
+                self.take_delivered_standby(job.id)
+            } else {
+                delivered
+            };
+            let notice = self.promote_standby(template_id, job.id, delivered, false);
+            promoted = notice.is_some();
+            retired = !promoted && self.retire(template_id);
+            notice
+        } else {
+            None
+        };
+        self.hub.stats.protocol_share(self.protocol, None);
+        self.send(ServerMessage::reply(id, Value::Bool(true)))
+            .await?;
+        if let Some(notice) = notice {
+            self.send(ServerMessage::Notify(notice)).await?;
+            if receipt.fresh && !retargeted && !armed_for_block {
+                self.arm_transaction_standby();
+            }
+        } else if retired {
+            self.fill().await?;
+        } else if !block && receipt.fresh && !retargeted {
+            self.arm_standby(&job);
         }
         if retargeted && !promoted {
             self.reissue().await?;

@@ -1,12 +1,10 @@
 use super::{
     AsyncRead, AsyncWrite, Hash384, Job, JobNotice, MAX_STANDBY_WINDOW, Mode, PendingWork, Result,
-    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work, next_work,
-    target_for,
+    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work, target_for,
 };
-use crate::{db::accepted::AcceptanceError, work::FillerUpdates};
+use crate::work::FillerUpdates;
 use std::{
     collections::{BTreeSet, VecDeque},
-    future::{Future, pending},
     sync::Arc,
 };
 
@@ -24,11 +22,6 @@ pub(super) struct Standby {
     ready: VecDeque<PreparedJob>,
     anchor: Option<Hash384>,
     pub(super) issued: BTreeSet<Hash384>,
-}
-
-pub(in crate::stratum) enum BurstStandby {
-    Ready(Arc<Work>),
-    PendingReplacement,
 }
 
 struct PreparedJob {
@@ -203,62 +196,7 @@ where
         .then(|| self.hub.work.filler_updates())
     }
 
-    pub(in crate::stratum) async fn record_with_standby<T>(
-        &mut self,
-        recorded: impl Future<Output = Result<T, AcceptanceError>>,
-        mut updates: Option<FillerUpdates>,
-        burst: Option<BurstStandby>,
-    ) -> Result<Result<T, AcceptanceError>> {
-        tokio::pin!(recorded);
-        let mut poll_replacement = matches!(burst, Some(BurstStandby::PendingReplacement));
-        let mut ready = match burst {
-            Some(BurstStandby::Ready(work)) => Some(work),
-            _ => None,
-        };
-        let mut switched = false;
-        let receipt = loop {
-            let sent = tokio::select! {
-                biased;
-                receipt = &mut recorded => break receipt,
-                Some(work) = async { ready.take() }, if ready.is_some() => {
-                    self.assign_standby(Ok(work)).await
-                }
-                work = next_work(&mut self.pending_work), if poll_replacement && !switched => {
-                    poll_replacement = false;
-                    self.offer_late_burst_replacement(work).await
-                }
-                work = next_work(&mut self.standby.pending), if self.standby.pending.is_some() => {
-                    self.assign_standby(work).await
-                }
-                changed = filler_changed(&mut updates), if updates.is_some() => {
-                    if !changed {
-                        updates = None;
-                        continue;
-                    }
-                    let Some(filler) = self.next_cut_filler() else {
-                        continue;
-                    };
-                    updates = None;
-                    switched = true;
-                    let sent = self.issue(&filler, false).await;
-                    self.work_since = filler.fetched;
-                    self.work = Some(filler);
-                    sent
-                }
-            };
-            if let Err(error) = sent {
-                // Resolve the writer's physical outcome even if the socket closes.
-                let _ = recorded.await;
-                return Err(error);
-            }
-        };
-        if switched && receipt.is_ok() {
-            self.request_standby();
-        }
-        Ok(receipt)
-    }
-
-    async fn offer_late_burst_replacement(
+    pub(super) async fn offer_late_burst_replacement(
         &mut self,
         work: Result<Arc<Work>, String>,
     ) -> Result<()> {
@@ -285,7 +223,7 @@ where
         Ok(())
     }
 
-    fn next_cut_filler(&self) -> Option<Arc<Work>> {
+    pub(super) fn next_cut_filler(&self) -> Option<Arc<Work>> {
         let active = self.work.as_ref()?;
         let filler = self.hub.work.filler()?;
         (filler.template.transactions == 0
@@ -442,13 +380,6 @@ where
             self.reissue().await?;
         }
         Ok(())
-    }
-}
-
-async fn filler_changed(updates: &mut Option<FillerUpdates>) -> bool {
-    match updates {
-        Some(updates) => updates.changed().await.is_ok(),
-        None => pending().await,
     }
 }
 

@@ -2,8 +2,9 @@
 use crate::{
     chain::Hash384,
     config::Mode,
+    console::Tally,
     db::{
-        BlockStatus, Op, Reader,
+        BlockStatus, Op, Reader, Writer,
         accepted::{CommittedBlock, read},
         now_millis,
     },
@@ -13,13 +14,19 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+use tokio::sync::{
+    oneshot::{self, error::TryRecvError},
+    watch,
 };
 
 const REPLAY_INTERVAL: Duration = Duration::from_millis(500);
 const OUTBOX_IDLE: Duration = Duration::from_millis(100);
+/// Attempt records a slot may have in the writer before it waits for the oldest.
+const MAX_OPEN_ATTEMPTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Stage {
@@ -57,6 +64,10 @@ impl Blocks {
             reader,
             stages: Mutex::new(HashMap::new()),
         }
+    }
+    /// Every read of the found-work outbox and the ledger has finished before this returns.
+    pub async fn drain(&self) -> Result<()> {
+        self.reader.drain().await
     }
     pub async fn get(&self, id: Hash384) -> Result<Option<OpenBlock>> {
         self.reader.read(move |c| read::open(c, id)).await
@@ -160,131 +171,234 @@ impl Blocks {
 }
 
 pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut jobs = Vec::new();
     let workers = workers.clamp(1, 64);
-    for slot in 0..workers {
-        let hub = Arc::clone(&hub);
-        let node = node.clone();
-        jobs.push(crate::lifecycle::spawn(hub.shutdown.clone(), async move {
-            let mut cursor = read::ReplayCursor::default();
-            let mut next_replay = Instant::now();
-            loop {
-                if *hub.shutdown.borrow() {
-                    return;
-                }
-                let registration_height = hub.registration_height();
-                let page = match hub
-                    .blocks
-                    .reader
-                    .read(move |c| read::fresh_payloads(c, slot, workers, registration_height))
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(error) => {
-                        tracing::warn!("cannot read found-work outbox: {error:#}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                };
-                let fresh = !page.is_empty();
-                if submit_page(&hub, &node, page).await {
-                    tokio::time::sleep(OUTBOX_IDLE).await;
-                    continue;
-                }
-                if Instant::now() >= next_replay {
-                    next_replay = Instant::now() + REPLAY_INTERVAL;
-                    let height = hub.registration_height();
-                    match hub
-                        .blocks
-                        .reader
-                        .read(move |c| read::recent_retries(c, slot, workers, height, now_millis()))
-                        .await
-                    {
-                        Ok(page) => {
-                            if submit_page(&hub, &node, page).await {
-                                tokio::time::sleep(OUTBOX_IDLE).await;
-                                continue;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!("cannot read due found-work retries: {error:#}")
-                        }
-                    }
-                    let height = hub.registration_height();
-                    match hub
-                        .blocks
-                        .reader
-                        .read(move |c| {
-                            read::replay_payload(c, cursor, slot, workers, height, now_millis())
-                        })
-                        .await
-                    {
-                        Ok((next, replay)) => {
-                            cursor = next;
-                            if replay.is_some() && submit_page(&hub, &node, replay).await {
-                                tokio::time::sleep(OUTBOX_IDLE).await;
-                            }
-                        }
-                        Err(error) => tracing::warn!("cannot read found-work replay: {error:#}"),
-                    }
-                }
-                if !fresh {
-                    hub.writer.wait_for_outbox(slot, workers, OUTBOX_IDLE).await;
-                }
-            }
-        }));
-    }
-    jobs
+    (0..workers)
+        .map(|slot| {
+            let outbox = Outbox {
+                reader: hub.blocks.reader.clone(),
+                writer: hub.writer.clone(),
+                heights: hub.heights.clone(),
+                shutdown: hub.shutdown.clone(),
+                tally: Arc::clone(&hub.tally),
+                node: node.clone(),
+                slot,
+                workers,
+            };
+            crate::lifecycle::spawn(hub.shutdown.clone(), outbox.run())
+        })
+        .collect()
 }
 
-async fn submit_page(
-    hub: &Hub,
-    node: &NodeClient,
-    page: impl IntoIterator<Item = read::Payload>,
-) -> bool {
-    let mut attempts = Vec::new();
-    let mut unavailable = false;
-    for payload in page {
-        let block = &payload.block;
-        if hub.registration_height() > block.window_end {
-            continue;
-        }
-        let acknowledged = match node.submit(&payload.header, &payload.body_hex).await {
-            Ok(Submission::Accepted) => {
-                hub.tally.accepted(block.height);
-                true
+/// One partition of the found-work outbox.
+struct Outbox {
+    reader: Reader,
+    writer: Writer,
+    heights: watch::Receiver<u64>,
+    shutdown: watch::Receiver<bool>,
+    tally: Arc<Tally>,
+    node: NodeClient,
+    slot: usize,
+    workers: usize,
+}
+
+impl Outbox {
+    fn registration_height(&self) -> u64 {
+        self.heights.borrow().saturating_add(1)
+    }
+
+    async fn run(self) {
+        let (slot, workers) = (self.slot, self.workers);
+        let mut cursor = read::ReplayCursor::default();
+        let mut next_replay = Instant::now();
+        let mut attempts = Attempts::default();
+        loop {
+            if *self.shutdown.borrow() {
+                return;
             }
-            Ok(Submission::Known) => true,
-            Ok(Submission::Stale(reason) | Submission::Rejected(reason)) => {
-                tracing::debug!("found block awaits authoritative lookup: {reason}");
-                false
+            // Answered records leave the set only between reads, so later reads see them.
+            if attempts.reap() {
+                tokio::time::sleep(OUTBOX_IDLE).await;
             }
-            Err(error) => {
-                tracing::debug!("durable block submission will retry: {error}");
-                unavailable = true;
-                false
+            let registration_height = self.registration_height();
+            let skip = attempts.ids();
+            let page = match self
+                .reader
+                .read(move |c| read::fresh_payloads(c, slot, workers, registration_height, &skip))
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!("cannot read found-work outbox: {error:#}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            let fresh = !page.is_empty();
+            if self.submit_page(page, &mut attempts).await {
+                tokio::time::sleep(OUTBOX_IDLE).await;
+                continue;
             }
-        };
-        attempts.push((block.id, acknowledged));
-        if unavailable {
-            break;
+            if Instant::now() >= next_replay {
+                next_replay = Instant::now() + REPLAY_INTERVAL;
+                let height = self.registration_height();
+                let skip = attempts.ids();
+                match self
+                    .reader
+                    .read(move |c| {
+                        read::recent_retries(c, slot, workers, height, now_millis(), &skip)
+                    })
+                    .await
+                {
+                    Ok(page) => {
+                        if self.submit_page(page, &mut attempts).await {
+                            tokio::time::sleep(OUTBOX_IDLE).await;
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!("cannot read due found-work retries: {error:#}")
+                    }
+                }
+                let height = self.registration_height();
+                match self
+                    .reader
+                    .read(move |c| {
+                        read::replay_payload(c, cursor, slot, workers, height, now_millis())
+                    })
+                    .await
+                {
+                    Ok((next, replay)) => {
+                        cursor = next;
+                        let replay = replay.filter(|payload| !attempts.holds(payload.block.id));
+                        if replay.is_some() && self.submit_page(replay, &mut attempts).await {
+                            tokio::time::sleep(OUTBOX_IDLE).await;
+                        }
+                    }
+                    Err(error) => tracing::warn!("cannot read found-work replay: {error:#}"),
+                }
+            }
+            if !fresh {
+                self.writer
+                    .wait_for_outbox(slot, workers, OUTBOX_IDLE)
+                    .await;
+            }
         }
     }
-    if !attempts.is_empty()
-        && let Err(error) = hub
+
+    /// The next page goes out while the outcome of this one is still being written.
+    async fn submit_page(
+        &self,
+        page: impl IntoIterator<Item = read::Payload>,
+        attempts: &mut Attempts,
+    ) -> bool {
+        let mut tried = Vec::new();
+        let mut unavailable = false;
+        for payload in page {
+            let block = &payload.block;
+            if self.registration_height() > block.window_end || attempts.holds(block.id) {
+                continue;
+            }
+            let acknowledged = match self.node.submit(&payload.header, &payload.body_hex).await {
+                Ok(Submission::Accepted) => {
+                    self.tally.accepted(block.height);
+                    true
+                }
+                Ok(Submission::Known) => true,
+                Ok(Submission::Stale(reason) | Submission::Rejected(reason)) => {
+                    tracing::debug!("found block awaits authoritative lookup: {reason}");
+                    false
+                }
+                Err(error) => {
+                    tracing::debug!("durable block submission will retry: {error}");
+                    unavailable = true;
+                    false
+                }
+            };
+            tried.push((block.id, acknowledged));
+            if unavailable {
+                break;
+            }
+        }
+        if tried.is_empty() {
+            return unavailable;
+        }
+        attempts.make_room().await;
+        let ids = tried.iter().map(|(id, _)| *id).collect();
+        let recorded = self
             .writer
-            .call(|done| Op::BlockAttempts {
-                rows: attempts,
-                retry_height: hub.registration_height().saturating_add(1),
+            .submit(|done| Op::BlockAttempts {
+                rows: tried,
+                retry_height: self.registration_height().saturating_add(1),
                 at: now_millis(),
                 done,
             })
-            .await
-    {
-        tracing::warn!("found-work outcome is uncertain; durable intent retained: {error:#}");
-        return true;
+            .await;
+        match recorded {
+            Ok(recorded) => attempts.open.push_back((ids, recorded)),
+            Err(error) => {
+                tracing::warn!(
+                    "found-work outcome is uncertain; durable intent retained: {error:#}"
+                );
+                return true;
+            }
+        }
+        unavailable
     }
-    unavailable
+}
+
+type Recorded = oneshot::Receiver<Result<(), String>>;
+
+/// Blocks whose attempt is still being written; no page offers them until it is.
+#[derive(Default)]
+struct Attempts {
+    open: VecDeque<(Vec<i64>, Recorded)>,
+}
+
+impl Attempts {
+    fn ids(&self) -> Vec<i64> {
+        self.open
+            .iter()
+            .flat_map(|(ids, _)| ids.iter().copied())
+            .collect()
+    }
+
+    fn holds(&self, id: i64) -> bool {
+        self.open.iter().any(|(ids, _)| ids.contains(&id))
+    }
+
+    /// Forgets written records; true if one failed and its blocks count as fresh again.
+    fn reap(&mut self) -> bool {
+        let mut failed = false;
+        self.open.retain_mut(|(_, recorded)| {
+            let outcome = match recorded.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Closed) => Err("the database writer stopped".into()),
+                Ok(outcome) => outcome,
+            };
+            failed |= uncertain(outcome);
+            false
+        });
+        failed
+    }
+
+    async fn make_room(&mut self) {
+        while self.open.len() >= MAX_OPEN_ATTEMPTS
+            && let Some((_, recorded)) = self.open.front_mut()
+        {
+            let outcome = recorded
+                .await
+                .unwrap_or_else(|_| Err("the database writer stopped".into()));
+            self.open.pop_front();
+            uncertain(outcome);
+        }
+    }
+}
+
+fn uncertain(outcome: Result<(), String>) -> bool {
+    if let Err(error) = &outcome {
+        tracing::warn!("found-work outcome is uncertain; durable intent retained: {error}");
+    }
+    outcome.is_err()
 }
 
 pub fn short(address: &str) -> &str {

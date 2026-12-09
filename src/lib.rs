@@ -337,7 +337,7 @@ async fn serve_open(
         registry,
         pplns: Mutex::new(log),
         writer: writer.clone(),
-        blocks: Blocks::new(reader.clone()),
+        blocks: Blocks::new(reader.separate()),
         reader: reader.clone(),
         tally: Arc::new(Tally::default()),
         shutdown: shutdown.clone(),
@@ -419,6 +419,7 @@ async fn serve_open(
         .acquire_many_owned(u32::try_from(hub.config.verify_threads)?)
         .await?;
     reader.drain().await?;
+    hub.blocks.drain().await?;
     tasks::save(&hub);
     hub.tally.log();
     Ok(())

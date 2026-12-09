@@ -224,7 +224,7 @@ fn current_first_attempts_and_old_replays_get_bounded_disjoint_turns() {
     )
     .unwrap();
     for (slot, latest) in [(0, 528), (1, 529)] {
-        let fresh = read::fresh_payloads(&c, slot, 2, 100).unwrap();
+        let fresh = read::fresh_payloads(&c, slot, 2, 100, &[]).unwrap();
         let ids: Vec<_> = fresh.iter().map(|payload| payload.block.id).collect();
         assert_eq!(
             ids,
@@ -270,13 +270,16 @@ fn recent_retries_skip_sparse_history_without_taking_other_slots_or_unready_work
             .map(|payload| payload.block.id)
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(read::fresh_payloads(&c, 0, 2, 100).unwrap()), [128348]);
     assert_eq!(
-        ids(read::recent_retries(&c, 0, 2, 100, 6000).unwrap()),
+        ids(read::fresh_payloads(&c, 0, 2, 100, &[]).unwrap()),
+        [128348]
+    );
+    assert_eq!(
+        ids(read::recent_retries(&c, 0, 2, 100, 6000, &[]).unwrap()),
         [128344, 128346]
     );
     assert_eq!(
-        ids(read::recent_retries(&c, 1, 2, 100, 6000).unwrap()),
+        ids(read::recent_retries(&c, 1, 2, 100, 6000, &[]).unwrap()),
         [128341]
     );
     let (_, older) = read::replay_payload(&c, Default::default(), 0, 2, 100, 6000).unwrap();
@@ -291,7 +294,7 @@ fn recent_retries_skip_sparse_history_without_taking_other_slots_or_unready_work
     )
     .unwrap();
     assert_eq!(
-        ids(read::recent_retries(&c, 0, 2, 100, 6000).unwrap()),
+        ids(read::recent_retries(&c, 0, 2, 100, 6000, &[]).unwrap()),
         [128342]
     );
 }
@@ -314,7 +317,7 @@ async fn registered_work_skips_submissions_and_retains_payload_until_reward_cred
     };
     assert_eq!(
         reader
-            .read(|c| read::fresh_payloads(c, 0, 1, 11))
+            .read(|c| read::fresh_payloads(c, 0, 1, 11, &[]))
             .await
             .unwrap()
             .len(),
@@ -335,7 +338,7 @@ async fn registered_work_skips_submissions_and_retains_payload_until_reward_cred
     assert_eq!(state, (0, 6000));
     assert!(
         reader
-            .read(|c| read::fresh_payloads(c, 0, 1, 12))
+            .read(|c| read::fresh_payloads(c, 0, 1, 12, &[]))
             .await
             .unwrap()
             .is_empty()

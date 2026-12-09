@@ -94,6 +94,22 @@ pub enum AcceptanceError {
     Unknown(String),
 }
 
+/// Admitted work waiting for its commit; an error means the outcome is unknown.
+pub struct Committing<T>(pub(in crate::db) tokio::sync::oneshot::Receiver<Result<T, String>>);
+
+impl<T> std::future::Future for Committing<T> {
+    type Output = Result<T, String>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0)
+            .poll(context)
+            .map(|answer| answer.unwrap_or_else(|_| Err("writer reply unavailable".into())))
+    }
+}
+
 type AcceptedRow = (u64, u64, u32, super::WorkerId, i64, u64, Option<i64>);
 
 pub fn receipt(connection: &Connection, fingerprint: Hash384) -> Result<Option<AcceptedReceipt>> {

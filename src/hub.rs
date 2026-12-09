@@ -3,10 +3,7 @@ use crate::{
     chain::{Hash384, Network},
     config::Config,
     console::Tally,
-    db::{
-        Reader, Writer,
-        accepted::{AcceptanceError, AcceptedReceipt, AcceptedWork},
-    },
+    db::{Reader, Writer, accepted::AcceptedReceipt},
     pplns::ShareLog,
     rate::CheckBudget,
     registry::Registry,
@@ -44,19 +41,7 @@ impl Hub {
         self.heights.borrow().saturating_add(1)
     }
 
-    /// Monetary accounting precedes optional cache/statistics updates and the Stratum ACK.
-    pub async fn record_share(
-        &self,
-        request: AcceptedWork,
-        pending: Arc<crate::db::accepted::pending::WorkLease>,
-    ) -> Result<AcceptedReceipt, AcceptanceError> {
-        let key = request.key.clone();
-        let network = request.found.as_ref().map(|found| found.network_difficulty);
-        let receipt = self.writer.accept_claimed(request, pending).await?;
-        self.record_committed(&key, network, &receipt);
-        Ok(receipt)
-    }
-
+    /// Optional cache and statistics updates after the monetary commit, before the Stratum ACK.
     pub(crate) fn record_committed(
         &self,
         key: &WorkerKey,

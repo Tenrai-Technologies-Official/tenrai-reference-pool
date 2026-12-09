@@ -276,6 +276,20 @@ impl Reader {
             .await?;
         Ok(())
     }
+
+    /// The same database on readers of its own, so the pool's background work and the requests
+    /// it answers never take each other's readers.
+    pub fn separate(&self) -> Self {
+        Self {
+            inner: Arc::new(ReaderPool {
+                path: self.inner.path.clone(),
+                idle: Mutex::new(Vec::new()),
+                permits: Arc::new(Semaphore::new(READERS)),
+                _checkpoint: Arc::clone(&self.inner._checkpoint),
+            }),
+            ids: self.ids.clone(),
+        }
+    }
     pub async fn block(&self, hash: &str) -> Result<Option<read::BlockDetail>> {
         let Some(hash) = Hash384::from_hex(hash) else {
             return Ok(None);

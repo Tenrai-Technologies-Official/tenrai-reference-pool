@@ -129,7 +129,12 @@ async fn block_batch_acknowledges_only_a_durable_prefix_and_holds_every_slot() {
     let tail_hash = tail.0.fingerprint;
     let batch = {
         let writer = writer.clone();
-        tokio::spawn(async move { writer.accept_batch(vec![first, refused, tail]).await })
+        tokio::spawn(async move {
+            writer
+                .admit_batch(vec![first, refused, tail])?
+                .await
+                .map_err(AcceptanceError::Unknown)
+        })
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         while writer.accepting.available_permits() != MAX_ACCEPTING - 3 {

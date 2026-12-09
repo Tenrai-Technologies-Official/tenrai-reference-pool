@@ -98,11 +98,13 @@ pub fn payloads(connection: &Connection, after: i64) -> rusqlite::Result<Vec<Pay
         .collect()
 }
 
+/// `skip` holds blocks whose last attempt is still being recorded.
 pub fn fresh_payloads(
     connection: &Connection,
     slot: usize,
     slots: usize,
     height: u64,
+    skip: &[i64],
 ) -> rusqlite::Result<Vec<Payload>> {
     let (slot, slots) = partition(slot, slots)?;
     let height = i64::try_from(height).map_err(|_| invalid("invalid registration height"))?;
@@ -112,7 +114,9 @@ pub fn fresh_payloads(
          FROM found_payload p INDEXED BY found_payload_retry CROSS JOIN blocks b ON b.id=p.block_id
          WHERE p.retry_at=0 AND p.block_id > (SELECT MAX(block_id) FROM found_payload)-?1
            AND p.block_id % ?2 = ?3 AND b.status<2 AND b.progress=0 AND b.window_end>=?4
-           AND b.height BETWEEN ?5 AND ?6 ORDER BY p.block_id DESC LIMIT ?7",
+           AND b.height BETWEEN ?5 AND ?6
+           AND p.block_id NOT IN (SELECT value FROM json_each(?8))
+           ORDER BY p.block_id DESC LIMIT ?7",
     )?;
     query
         .query_map(
@@ -123,7 +127,8 @@ pub fn fresh_payloads(
                 height,
                 (anchor - FRESH_ANCHOR_LOOKBACK).max(0),
                 anchor,
-                PAYLOAD_PAGE as i64
+                PAYLOAD_PAGE as i64,
+                id_list(skip),
             ],
             |row| payload(connection, row),
         )?
@@ -136,6 +141,7 @@ pub fn recent_retries(
     slots: usize,
     height: u64,
     now: u64,
+    skip: &[i64],
 ) -> rusqlite::Result<Vec<Payload>> {
     let (slot, slots) = partition(slot, slots)?;
     let height = i64::try_from(height).map_err(|_| invalid("invalid registration height"))?;
@@ -147,6 +153,7 @@ pub fn recent_retries(
              AND p.block_id % ?2 = ?3 AND b.status=0 AND b.progress=0
              AND b.height<?4 AND b.window_end>=?4
              AND p.retry_at>0 AND (p.retry_at<=?5 OR p.retry_at>?6)
+             AND p.block_id NOT IN (SELECT value FROM json_each(?8))
            ORDER BY p.retry_at,p.block_id LIMIT ?7
          )
          SELECT p.block_id,p.header,p.body_hex FROM due
@@ -163,10 +170,15 @@ pub fn recent_retries(
                 crate::db::int(now.into()),
                 crate::db::int(now.saturating_add(PAYLOAD_RETRY_MILLIS).into()),
                 RECENT_RETRY_PAGE,
+                id_list(skip),
             ],
             |row| payload(connection, row),
         )?
         .collect()
+}
+
+fn id_list(ids: &[i64]) -> String {
+    serde_json::to_string(ids).unwrap_or_else(|_| "[]".into())
 }
 
 #[derive(Clone, Copy, Default)]
