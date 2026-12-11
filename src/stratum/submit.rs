@@ -70,7 +70,10 @@ where
             }
         };
         if accepted.block {
-            // A block's successors are chosen only after the earlier answers, as before.
+            if !retargeted && self.hands_over_early(&accepted.job, accepted.job.id, 0) {
+                return self.record_early_block(id, key, accepted).await;
+            }
+            // Settle earlier replies before selecting a successor.
             self.settle().await?;
             if self.is_empty_burst_job(accepted.job.id) {
                 return self.record_empty_burst(id, accepted, retargeted).await;
@@ -101,12 +104,7 @@ where
                 if prefetched {
                     self.cancel_replacement();
                 }
-                self.settle().await?;
-                let nonce = header[248..280].try_into().expect("fixed work header");
-                self.jobs.release(job.id, nonce);
-                self.send(ServerMessage::reject(id, RejectReason::RateLimited))
-                    .await?;
-                return self.reissue_after_standby_failure(job.id).await;
+                return self.refuse_busy(id, job.id, &header).await;
             }
             Err(AcceptanceError::Unknown(error)) => {
                 bail!("share outcome unknown; reconnect and retry the same proof: {error}")
@@ -124,10 +122,66 @@ where
             refill,
             armed_for_block,
             delivered,
+            early: false,
         };
         self.receipts
             .push_back(Receipt::Share(committing, Box::new(share)));
         Ok(())
+    }
+
+    /// Sends the prepared successor early. The reply and block relay wait for the durable commit.
+    async fn record_early_block(
+        &mut self,
+        id: Value,
+        key: WorkerKey,
+        accepted: Accepted,
+    ) -> Result<()> {
+        let request = self.accepted_work(&accepted, &key);
+        let Accepted {
+            job,
+            header,
+            block,
+            pending,
+        } = accepted;
+        let committing = match self.hub.writer.admit_claimed(request, pending) {
+            Ok(committing) => committing,
+            Err(AcceptanceError::Busy) => return self.refuse_busy(id, job.id, &header).await,
+            Err(AcceptanceError::Unknown(error)) => {
+                bail!("share outcome unknown; reconnect and retry the same proof: {error}")
+            }
+        };
+        let (notice, probes) = self.hand_over_early(&job);
+        let share = ShareReceipt {
+            id,
+            key,
+            job,
+            block,
+            retargeted: false,
+            refill: false,
+            armed_for_block: !probes,
+            delivered: None,
+            early: true,
+        };
+        self.receipts
+            .push_back(Receipt::Share(committing, Box::new(share)));
+        match notice {
+            Some(notice) => self.send(ServerMessage::Notify(notice)).await,
+            None => self.fill().await,
+        }
+    }
+
+    async fn refuse_busy(
+        &mut self,
+        id: Value,
+        job: Hash384,
+        header: &[u8; HEADER_BYTES],
+    ) -> Result<()> {
+        self.settle().await?;
+        let nonce = header[248..280].try_into().expect("fixed work header");
+        self.jobs.release(job, nonce);
+        self.send(ServerMessage::reject(id, RejectReason::RateLimited))
+            .await?;
+        self.reissue_after_standby_failure(job).await
     }
 
     async fn refuse_share(
@@ -188,9 +242,19 @@ where
             refill,
             armed_for_block,
             delivered,
+            early,
             ..
         } = share;
         self.note_receipt(&receipt);
+        if early {
+            self.hub.stats.protocol_share(self.protocol, None);
+            self.send(ServerMessage::reply(id, Value::Bool(true)))
+                .await?;
+            if receipt.fresh && !armed_for_block {
+                self.arm_transaction_standby();
+            }
+            return Ok(());
+        }
         let template = &job.work.template;
         let mut promoted = false;
         let mut retired = false;

@@ -790,21 +790,29 @@ async fn a_durable_share_starts_prefetch_before_the_first_block() {
         .write_all(submission.as_bytes())
         .await
         .unwrap();
+    // The prepared successor follows at once; the answer waits for the durable commit.
+    let promoted = client.read().await;
+    assert_eq!(promoted["method"], "mining.notify");
+    assert_eq!(promoted["params"], offer["params"]["job"]);
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
-            .await
-            .is_err()
+        tokio::time::timeout(Duration::from_millis(80), async {
+            while client.read().await["id"].is_null() {}
+        })
+        .await
+        .is_err()
     );
     assert!(!rig.node.candidates().contains(&block));
     lock.execute_batch("COMMIT").unwrap();
     drop(lock);
 
-    let accepted = client.read().await;
+    let accepted = loop {
+        let row = client.read().await;
+        if !row["id"].is_null() {
+            break row;
+        }
+    };
     assert_eq!(accepted["id"], 4001);
     assert_eq!(accepted["result"], true, "{accepted}");
-    let promoted = client.read().await;
-    assert_eq!(promoted["method"], "mining.notify");
-    assert_eq!(promoted["params"], offer["params"]["job"]);
 
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
@@ -944,31 +952,31 @@ async fn standby_requires_the_predecessor_and_both_acknowledgements_are_durable(
         let line = json!({"id": id, "method":"mining.submit", "params":params}).to_string() + "\n";
         client.writer.write_all(line.as_bytes()).await.unwrap();
     }
+    // The standby follows the first block at once; neither answer comes before the commit.
+    let promoted = client.read().await;
+    assert_eq!(promoted["method"], "mining.notify");
+    assert_eq!(promoted["params"], standby);
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
-            .await
-            .is_err()
+        tokio::time::timeout(Duration::from_millis(80), async {
+            while client.read().await["id"].is_null() {}
+        })
+        .await
+        .is_err()
     );
     assert!(!rig.node.candidates().contains(&first_block));
     assert!(!rig.node.candidates().contains(&second_block));
     lock.execute_batch("COMMIT").unwrap();
     drop(lock);
-    let mut confirmed = false;
     for id in [6001, 6002] {
         loop {
             let answer = client.read().await;
-            if answer["method"] == "mining.notify" {
-                assert_eq!(id, 6002);
-                assert_eq!(answer["params"], standby);
-                confirmed = true;
-            } else if !answer["id"].is_null() {
+            if !answer["id"].is_null() {
                 assert_eq!(answer["id"], id);
                 assert_eq!(answer["result"], true, "{answer}");
                 break;
             }
         }
     }
-    assert!(confirmed);
     assert_eq!(client.call("mining.submit", second).await["result"], true);
     let (another, _) = client.block_proof(&standby, 10_000);
     let refused = client
@@ -998,20 +1006,66 @@ async fn failed_predecessor_commit_does_not_admit_standby() {
     let connection = crate::db::connect(&rig.database, false).unwrap();
     connection.execute_batch("CREATE TRIGGER test_failed_receipt BEFORE INSERT ON accepted_work BEGIN SELECT RAISE(ABORT, 'controlled predecessor commit failure'); END").unwrap();
     drop(connection);
-    let lines = [(6001, active, first), (6002, standby, second)]
+    let lines = [(6001, active, first), (6002, standby.clone(), second)]
         .map(|(id, job, nonce)| json!({"id": id, "method":"mining.submit", "params":["rig", job["job_id"], hex::encode(nonce)]}).to_string() + "\n")
         .concat();
     client.writer.write_all(lines.as_bytes()).await.unwrap();
-    let line = tokio::time::timeout(WAIT, client.lines.next_line())
+    // Only the prepared successor went out early; the unknown outcome ends the session unanswered.
+    let mut promoted = Vec::new();
+    while let Some(line) = tokio::time::timeout(WAIT, client.lines.next_line())
         .await
         .unwrap()
-        .unwrap();
-    assert!(
-        line.is_none(),
-        "no acknowledgement or promotion on unknown durable outcome: {line:?}"
-    );
+        .unwrap()
+    {
+        let row: Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            row["id"].is_null(),
+            "no acknowledgement on unknown durable outcome: {row}"
+        );
+        if row["method"] == "mining.notify" {
+            promoted.push(row["params"].clone());
+        }
+    }
+    assert_eq!(promoted.first(), Some(&standby));
     assert!(!rig.node.candidates().contains(&first_block));
     assert!(!rig.node.candidates().contains(&second_block));
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_handed_over_early_stays_durable_when_its_miner_leaves_during_the_commit() {
+    let rig = rig().await;
+    let (stop, pool) = start(&rig.config);
+    let (mut client, active, standby) = opted_in_pair(&rig).await;
+    let (nonce, block) = client.block_proof(&active, 0);
+    let proof = json!(["rig", active["job_id"], hex::encode(nonce)]);
+    let lock = crate::db::connect(&rig.database, false).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    client.send("mining.submit", proof.clone()).await;
+    let promoted = client.read().await;
+    assert_eq!(promoted["method"], "mining.notify");
+    assert_eq!(promoted["params"], standby);
+    drop(client);
+    assert!(!rig.node.candidates().contains(&block));
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    until("the durable block reaches the node", async || {
+        rig.node.candidates().contains(&block).then_some(())
+    })
+    .await;
+    let mut retry = Client::connect(rig.config.listeners[0].address.port()).await;
+    retry.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(retry.call("mining.submit", proof).await["result"], true);
+    let read = crate::db::connect(&rig.database, true).unwrap();
+    let blocks: i64 = read
+        .query_row("SELECT COUNT(*) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        blocks, 2,
+        "the warm-up block and the one handed over early, once each"
+    );
+    drop(read);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();
 }
@@ -1116,12 +1170,14 @@ async fn wide_standby_is_offered_during_the_first_block_write_without_admitting_
     let (nonce, second_block) = client.block_proof(&child, 0);
     let line = json!({"id":4002,"method":"mining.submit","params":["rig",child["job_id"],hex::encode(nonce)]}).to_string() + "\n";
     client.writer.write_all(line.as_bytes()).await.unwrap();
+    let mut offers = Vec::new();
     let early_reply = tokio::time::timeout(Duration::from_millis(50), async {
         loop {
             let row = client.read().await;
             if row["method"] != "mining.standby" {
                 break row;
             }
+            offers.push(row["params"]["job"].clone());
         }
     })
     .await;
@@ -1148,10 +1204,16 @@ async fn wide_standby_is_offered_during_the_first_block_write_without_admitting_
                 assert_eq!(row["result"], true, "{row}");
                 break;
             }
+            _ if row["method"] == "mining.standby" => offers.push(row["params"]["job"].clone()),
             _ if row["method"] == "mining.notify" => {
                 assert!(predecessor_committed);
-                assert_eq!(row["params"], child);
-                confirmed = true;
+                if confirmed {
+                    // The child's block hands over to a successor prepared meanwhile.
+                    assert!(offers.contains(&row["params"]), "{row}");
+                } else {
+                    assert_eq!(row["params"], child);
+                    confirmed = true;
+                }
             }
             _ => {}
         }
@@ -1700,10 +1762,23 @@ async fn check_native_standby_window(batch: bool) {
         .write_all(submissions.as_bytes())
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
-            .await
-            .is_err()
+    // Each block hands over to its prepared successor at once; no answer precedes the commit.
+    let mut confirmed = 0;
+    let held = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let row = client.read().await;
+            assert!(row["id"].is_null(), "an answer before the commit: {row}");
+            if row["method"] == "mining.notify" && confirmed + 1 < jobs.len() {
+                confirmed += 1;
+                assert_eq!(row["params"], jobs[confirmed]);
+            }
+        }
+    })
+    .await;
+    assert!(held.is_err());
+    assert_eq!(
+        confirmed, 6,
+        "the window's successors go out during the commit"
     );
     assert!(
         blocks
@@ -1714,7 +1789,6 @@ async fn check_native_standby_window(batch: bool) {
     drop(lock);
 
     let mut accepted = 0;
-    let mut confirmed = 0;
     while accepted < jobs.len() {
         let row = client.read().await;
         if let Some(id) = row["id"].as_u64() {
@@ -1731,13 +1805,8 @@ async fn check_native_standby_window(batch: bool) {
                 );
             }
             accepted += 1;
-        } else if row["method"] == "mining.notify" && confirmed + 1 < jobs.len() {
-            confirmed += 1;
-            assert_eq!(confirmed, accepted);
-            assert_eq!(row["params"], jobs[confirmed]);
         }
     }
-    assert_eq!(confirmed, 6);
     if batch {
         let replay =
             json!({"id":6000,"method":"mining.submit_batch","params":group}).to_string() + "\n";
@@ -1832,9 +1901,52 @@ async fn native_standby_batch_keeps_a_valid_first_block_when_the_next_job_is_out
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_standby_batch_reissues_work_if_storage_refuses_the_tail() {
+    check_refused_batch_tail(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_early_standby_batch_keeps_its_successor_if_storage_refuses_the_tail() {
+    check_refused_batch_tail(true).await;
+}
+
+/// Storage refuses the batch's second block. Without a prepared successor for it, the session
+/// reissues that job after the answers; with one, the successors took over at receipt.
+async fn check_refused_batch_tail(early: bool) {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);
-    let (mut client, jobs) = ready_batch(&rig, 2).await;
+    let mut release = None;
+    let (mut client, jobs) = if early {
+        ready_batch(&rig, 3).await
+    } else {
+        let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+        client.login(&format!("{}.rig", address(8))).await;
+        assert_eq!(
+            client.call("mining.enable_standby", json!([6, true])).await["result"],
+            true
+        );
+        let (requested, request) = oneshot::channel();
+        let (held, paused) = oneshot::channel::<()>();
+        {
+            let mut chain = rig.node.chain.lock().unwrap();
+            chain.empty_templates_before_pause = 1;
+            chain.next_empty_template = Some((requested, paused));
+        }
+        release = Some(held);
+        let active = client.job.clone().unwrap();
+        let share = client.share_nonce();
+        let armed = client
+            .call(
+                "mining.submit",
+                json!(["rig", active["job_id"], hex::encode(share)]),
+            )
+            .await;
+        assert_eq!(armed["result"], true, "{armed}");
+        let offer = client.read().await;
+        assert_eq!(offer["method"], "mining.standby");
+        assert_eq!(offer["params"]["replaces"], active["job_id"]);
+        tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+        (client, vec![active, offer["params"]["job"].clone()])
+    };
     let (first, winning) = client.block_proof(&jobs[0], 0);
     let (second, refused) = client.block_proof(&jobs[1], 0);
     let fault = crate::db::connect(&rig.database, false).unwrap();
@@ -1853,7 +1965,8 @@ async fn native_standby_batch_reissues_work_if_storage_refuses_the_tail() {
         + "\n";
     client.writer.write_all(input.as_bytes()).await.unwrap();
     let mut replies = 0;
-    loop {
+    let mut promoted = Vec::new();
+    while replies < 2 {
         let frame = client.read().await;
         match frame["id"].as_u64() {
             Some(8000) => {
@@ -1866,16 +1979,29 @@ async fn native_standby_batch_reissues_work_if_storage_refuses_the_tail() {
                 assert_eq!(frame["error"][0], RejectReason::RateLimited.code());
                 replies += 1;
             }
-            _ if replies == 2 && frame["method"] == "mining.notify" => {
-                assert_ne!(frame["params"]["job_id"], jobs[1]["job_id"]);
-                assert_eq!(
-                    frame["params"]["registration_height"],
-                    jobs[1]["registration_height"]
-                );
-                break;
+            _ if frame["method"] == "mining.notify" => {
+                promoted.push(frame["params"]["job_id"].clone());
             }
             _ => {}
         }
+    }
+    if early {
+        assert_eq!(
+            promoted,
+            [jobs[1]["job_id"].clone(), jobs[2]["job_id"].clone()]
+        );
+    } else {
+        let reissued = loop {
+            let frame = client.read().await;
+            if frame["method"] == "mining.notify" {
+                break frame["params"].clone();
+            }
+        };
+        assert_ne!(reissued["job_id"], jobs[1]["job_id"]);
+        assert_eq!(
+            reissued["registration_height"],
+            jobs[1]["registration_height"]
+        );
     }
     fault.execute_batch("DROP TRIGGER batch_refusal").unwrap();
     client.submit_block().await;
@@ -1886,8 +2012,10 @@ async fn native_standby_batch_reissues_work_if_storage_refuses_the_tail() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(counts, (3, true, false));
+    // The early session found its warm-up block before the batch.
+    assert_eq!(counts, (if early { 3 } else { 2 }, true, false));
     drop(fault);
+    drop(release);
     stop.send(()).unwrap();
     pool.await.unwrap().unwrap();
 }
@@ -2025,13 +2153,16 @@ async fn websocket_standby_accepts_two_distinct_blocks_in_order() {
         )
         .await;
     }
+    // The standby follows the first block at once, ahead of its durable answer.
     let mut confirmed = false;
     for id in [5, 6] {
         loop {
             let row = next().await;
             if row["method"] == "mining.notify" {
-                assert_eq!(id, 6);
-                assert_eq!(row["params"], standby);
+                if !confirmed {
+                    assert_eq!(id, 5);
+                    assert_eq!(row["params"], standby);
+                }
                 confirmed = true;
             } else if !row["id"].is_null() {
                 assert_eq!(row["id"], id);

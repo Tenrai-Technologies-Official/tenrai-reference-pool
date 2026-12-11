@@ -601,6 +601,7 @@ impl Client {
             )
             .await;
         let mut accepted = false;
+        let mut replacement = None;
         let mut offers = Vec::new();
         loop {
             let message = self.read().await;
@@ -610,8 +611,10 @@ impl Client {
             } else if message["method"] == "mining.standby" {
                 offers.push(message);
             } else if message["method"] == "mining.notify" {
-                assert!(accepted, "replacement requires a durable predecessor");
-                let job = &message["params"]["job_id"];
+                replacement = Some(message["params"]["job_id"].clone());
+            }
+            // A prepared successor may follow at once; the answer still waits for the commit.
+            if accepted && let Some(job) = &replacement {
                 return offers
                     .into_iter()
                     .skip_while(|offer| &offer["params"]["replaces"] != job)

@@ -42,9 +42,10 @@ async fn submit(client: &mut Client, jobs: &VecDeque<Value>, id: u64) -> (Value,
     (params, block)
 }
 
+/// The block's prepared successor may follow at once; its answer waits for the durable commit.
 async fn confirm(client: &mut Client, jobs: &mut VecDeque<Value>, id: u64) {
-    let mut accepted = false;
-    loop {
+    let (mut accepted, mut promoted) = (false, false);
+    while !accepted || !promoted {
         let message = client.read().await;
         if message["id"] == id {
             assert_eq!(message["result"], true, "{message}");
@@ -52,13 +53,10 @@ async fn confirm(client: &mut Client, jobs: &mut VecDeque<Value>, id: u64) {
         } else if message["method"] == "mining.standby" {
             append(jobs, &message);
         } else if message["method"] == "mining.notify" {
-            assert!(
-                accepted,
-                "the ordinary notice confirms a durable predecessor"
-            );
+            assert!(!promoted, "one successor per block: {message}");
             jobs.pop_front().unwrap();
             assert_eq!(message["params"], *jobs.front().unwrap());
-            return;
+            promoted = true;
         }
     }
 }
@@ -133,15 +131,37 @@ async fn a_durable_native_winner_gets_one_exclusive_leased_tail() {
     let lock = crate::db::connect(&rig.database, false).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (submitted, _) = submit(&mut client, &jobs, 6901).await;
+    // The empty successor follows at once; the answer and the leased tail wait for the commit.
+    let promoted = client.read().await;
+    assert_eq!(promoted["method"], "mining.notify");
+    jobs.pop_front().unwrap();
+    assert_eq!(promoted["params"], *jobs.front().unwrap());
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), client.lines.next_line())
-            .await
-            .is_err()
+        tokio::time::timeout(Duration::from_millis(80), async {
+            loop {
+                let message = client.read().await;
+                assert!(message["id"].is_null(), "{message}");
+                if message["method"] == "mining.standby" {
+                    append(&mut jobs, &message);
+                }
+            }
+        })
+        .await
+        .is_err()
     );
     assert_eq!(rig.node.chain.lock().unwrap().transaction_templates, before);
     lock.execute_batch("COMMIT").unwrap();
     drop(lock);
-    confirm(&mut client, &mut jobs, 6901).await;
+    loop {
+        let message = client.read().await;
+        if message["id"] == 6901 {
+            assert_eq!(message["result"], true, "{message}");
+            break;
+        }
+        if message["method"] == "mining.standby" {
+            append(&mut jobs, &message);
+        }
+    }
     fill_window(&mut client, &mut jobs, 7).await;
     assert!(jobs.iter().all(|job| !is_leased(job)));
 
@@ -238,12 +258,12 @@ async fn transaction_standby_successors_are_durable_before_the_batch_reply() {
         .write_all((batch.to_string() + "\n").as_bytes())
         .await
         .unwrap();
-    // Nothing answers the batch before its blocks are durable; more successors may come.
+    // Nothing answers the batch before its blocks are durable; successors and offers may come.
     while let Ok(line) =
         tokio::time::timeout(Duration::from_millis(80), client.lines.next_line()).await
     {
         let frame: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
-        assert_eq!(frame["method"], "mining.standby", "{frame}");
+        assert!(frame["id"].is_null(), "{frame}");
     }
     assert!(!rig.node.candidates().contains(&first));
     assert!(!rig.node.candidates().contains(&second));
@@ -319,7 +339,10 @@ async fn a_batching_miner_gets_transaction_successors_up_to_its_window() {
     })
     .await
     .expect("four transaction successors, not two");
-    let leased = jobs.iter().skip(1).map(|job| job["job_id"].as_str().unwrap());
+    let leased = jobs
+        .iter()
+        .skip(1)
+        .map(|job| job["job_id"].as_str().unwrap());
     assert_eq!(leased.collect::<std::collections::BTreeSet<_>>().len(), 4);
     let _ = stop.send(());
     pool.await.unwrap().unwrap();

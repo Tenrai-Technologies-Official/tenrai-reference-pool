@@ -322,6 +322,45 @@ where
             })
     }
 
+    /// Checks that the current job or batch has a usable successor before committing.
+    pub(in crate::stratum) fn hands_over_early(
+        &self,
+        first: &Job,
+        last: Hash384,
+        ahead: usize,
+    ) -> bool {
+        self.recording.is_none()
+            && self.empty_burst.is_none()
+            && self.current_job == Some(first.id)
+            && self
+                .work
+                .as_ref()
+                .is_some_and(|work| work.template.id == first.work.template.id)
+            && self.standby.window > 0
+            && self.standby.ready.get(ahead).is_some_and(|next| {
+                next.replaces == last
+                    && self.standby_usable(&next.job.work)
+                    && next.job.share_target
+                        == target_for(u128::from(self.vardiff.difficulty()))
+                            .max(next.job.work.template.target)
+            })
+    }
+
+    /// Promotes the successor and reports whether the commit can arm a transaction probe.
+    pub(in crate::stratum) fn hand_over_early(&mut self, job: &Job) -> (Option<JobNotice>, bool) {
+        let armed = self.standby.armed;
+        let template = &job.work.template;
+        if template.transactions == 0 {
+            self.spent_empty = Some(template.id);
+        }
+        let notice = self.promote_standby(template.id, job.id, None, false);
+        if notice.is_none() {
+            self.retire(template.id);
+        }
+        let probes = armed && notice.is_some();
+        (notice, probes)
+    }
+
     pub(in crate::stratum) fn promote_standby(
         &mut self,
         template: Hash384,

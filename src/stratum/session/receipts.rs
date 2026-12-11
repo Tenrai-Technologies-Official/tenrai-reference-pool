@@ -29,6 +29,8 @@ pub(in crate::stratum) struct ShareReceipt {
     pub(in crate::stratum) refill: bool,
     pub(in crate::stratum) armed_for_block: bool,
     pub(in crate::stratum) delivered: Option<Arc<Work>>,
+    /// The successor was sent before the commit.
+    pub(in crate::stratum) early: bool,
 }
 
 pub(in crate::stratum) struct BurstReceipt {
@@ -44,6 +46,8 @@ pub(in crate::stratum) struct BatchReceipt {
     pub(super) key: WorkerKey,
     pub(super) jobs: Vec<(BlockSubmission, Job)>,
     pub(super) retargeted: bool,
+    /// Early promotion status. `Some(true)` lets the commit arm a probe.
+    pub(super) early: Option<bool>,
 }
 
 /// While a block waits for its commit: the next-cut filler to switch to and a late burst offer.
@@ -81,6 +85,14 @@ impl Receipt {
         match self {
             Self::Share(_, share) => share.block,
             Self::Burst(..) | Self::Batch(..) => true,
+        }
+    }
+
+    const fn reissues(&self) -> bool {
+        match self {
+            Self::Share(_, share) => share.retargeted,
+            Self::Burst(_, burst) => burst.retargeted,
+            Self::Batch(_, batch) => batch.retargeted,
         }
     }
 
@@ -139,16 +151,19 @@ where
         self.deferred.is_none() && self.receipts.len() < MAX_RECEIPTS
     }
 
-    /// Shares are checked behind queued receipts, but nothing behind a block; every other
-    /// request waits until the earlier answers are out.
+    /// Pipelines shares and eligible batches while preserving job reissue order.
     pub(super) fn waits(&self, message: &ClientMessage) -> bool {
         !self.receipts.is_empty()
             && (self.recording.is_some()
                 || !self.ready()
-                || !matches!(message, ClientMessage::Submit { .. }))
+                || match message {
+                    ClientMessage::Submit { .. } => false,
+                    ClientMessage::SubmitBatch(_) => self.receipts.iter().any(Receipt::reissues),
+                    _ => true,
+                })
     }
 
-    /// A block's replacement job follows its durable answer; only a burst offers it earlier.
+    /// Holds job updates for a block without an early successor.
     pub(super) fn takes_work(&self) -> bool {
         self.recording
             .as_ref()

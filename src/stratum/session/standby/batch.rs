@@ -1,4 +1,4 @@
-use super::{PreparedJob, Session, Wire};
+use super::{Job, JobNotice, PreparedJob, Session, Wire};
 use crate::{
     chain::Hash384,
     db::accepted::{AcceptanceError, AcceptedReceipt},
@@ -36,6 +36,7 @@ where
             || !self.standby.batches()
             || submissions.len() > self.standby.window
         {
+            self.settle().await?;
             return self
                 .reject_batch(submissions, RejectReason::Unsupported)
                 .await;
@@ -200,9 +201,20 @@ where
         checked: Vec<CheckedProof>,
         retargeted: bool,
     ) -> Result<()> {
+        let count = checked.len();
+        let last = checked[count - 1].accepted.job.id;
+        let early = !retargeted && self.hands_over_early(&checked[0].accepted.job, last, count - 1);
+        if !early {
+            // Settle earlier replies before selecting a successor.
+            self.settle().await?;
+        }
         let first = &checked[0].accepted;
         let first_job = first.job.id;
-        let updates = self.filler_while_recording(&first.job, first.block, retargeted);
+        let updates = if early {
+            None
+        } else {
+            self.filler_while_recording(&first.job, first.block, retargeted)
+        };
         let first_nonce = first.header[248..280]
             .try_into()
             .expect("fixed work header");
@@ -228,15 +240,53 @@ where
                 bail!("batch outcome unknown; reconnect and retry the same proofs: {error}");
             }
         };
-        self.recording = Some(Recording::new(updates, false));
+        if !early {
+            self.recording = Some(Recording::new(updates, false));
+            let batch = BatchReceipt {
+                key: key.clone(),
+                jobs,
+                retargeted,
+                early: None,
+            };
+            self.receipts
+                .push_back(Receipt::Batch(committing, Box::new(batch)));
+            return Ok(());
+        }
+        let notices = self.hand_over_batch(&jobs);
         let batch = BatchReceipt {
             key: key.clone(),
             jobs,
             retargeted,
+            early: Some(notices.len() == count),
         };
         self.receipts
             .push_back(Receipt::Batch(committing, Box::new(batch)));
+        for notice in notices {
+            self.send(ServerMessage::Notify(notice)).await?;
+        }
+        if self.work.is_none() {
+            self.fill().await?;
+        }
         Ok(())
+    }
+
+    /// Promotes the batch's prepared successors in order.
+    fn hand_over_batch(&mut self, jobs: &[(BlockSubmission, Job)]) -> Vec<JobNotice> {
+        let count = jobs.len();
+        let mut notices = Vec::with_capacity(count);
+        for (index, (_, job)) in jobs.iter().enumerate() {
+            let template = &job.work.template;
+            if template.transactions == 0 {
+                self.spent_empty = Some(template.id);
+            }
+            match self.promote_standby(template.id, job.id, None, index + 1 < count) {
+                Some(notice) => notices.push(notice),
+                None => {
+                    self.retire(template.id);
+                }
+            }
+        }
+        notices
     }
 
     pub(in crate::stratum::session) async fn finish_batch(
@@ -245,8 +295,14 @@ where
         receipts: Vec<AcceptedReceipt>,
     ) -> Result<()> {
         let BatchReceipt {
-            jobs, retargeted, ..
+            jobs,
+            retargeted,
+            early,
+            ..
         } = batch;
+        if let Some(probes) = early {
+            return self.answer_early_batch(jobs, receipts, probes).await;
+        }
         let count = receipts.len();
         let mut jobs = jobs.into_iter();
         for (index, receipt) in receipts.into_iter().enumerate() {
@@ -282,6 +338,32 @@ where
                 self.retire(work.template.id);
             }
         }
+        if self.work.is_none() {
+            self.fill().await?;
+        }
+        self.request_standby();
+        Ok(())
+    }
+
+    async fn answer_early_batch(
+        &mut self,
+        jobs: Vec<(BlockSubmission, Job)>,
+        receipts: Vec<AcceptedReceipt>,
+        probes: bool,
+    ) -> Result<()> {
+        let count = receipts.len();
+        let mut proofs = jobs.into_iter().map(|(proof, _)| proof);
+        for (index, receipt) in receipts.into_iter().enumerate() {
+            let proof = proofs.next().expect("each receipt has a checked proof");
+            self.note_receipt(&receipt);
+            self.hub.stats.protocol_share(self.protocol, None);
+            self.send(ServerMessage::reply(proof.id, Value::Bool(true)))
+                .await?;
+            if probes && receipt.fresh && index + 1 == count {
+                self.arm_transaction_standby();
+            }
+        }
+        self.reject_batch(proofs, RejectReason::RateLimited).await?;
         if self.work.is_none() {
             self.fill().await?;
         }
