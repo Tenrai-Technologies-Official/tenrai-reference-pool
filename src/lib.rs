@@ -75,6 +75,12 @@ const WALLET_RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+/// How long a pool that ran before waits for the wallet daemon before it mines to its stored address.
+const STORED_WALLET_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
 const CANDIDATE_WORKERS: usize = 8;
 /// How long a stopping pool waits for a payout send that is already at the wallet daemon.
 const PAYOUT_STOP: Duration = Duration::from_secs(60);
@@ -86,7 +92,11 @@ pub async fn run(config: Config) -> Result<()> {
 /// Run until stop and drain the database on shutdown or failure.
 pub async fn serve(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
     tracing::info!("tenrai-pool {}", env!("CARGO_PKG_VERSION"));
-    let (writer, reader, database) = db::open(&config.db)?;
+    let bundle = db::bundle::CommitBundle::new(config.commit_bundle);
+    if let Some(path) = &config.commit_bundle_file {
+        db::bundle::follow(path.clone(), config.commit_bundle, bundle.clone());
+    }
+    let (writer, reader, database) = db::open_with(&config.db, bundle)?;
     let served = serve_open(config, stop, writer.clone(), reader).await;
     let closed = writer.shutdown().await;
     drop(writer);
@@ -176,7 +186,9 @@ async fn serve_open(
         .map(|token| Wallet::new(config.wallet.clone(), token))
         .transpose()?;
     let reached = match &wallet {
-        Some(wallet) => reach_wallet(&config, wallet, network, chain_id).await?,
+        Some(wallet) => {
+            reach_wallet(&config, wallet, network, chain_id, stored_address.is_some()).await?
+        }
         None => None,
     };
     let pool_address = choose_pool_address(
@@ -632,13 +644,43 @@ fn report_wait(outage: &mut NodeOutage, what: &str, error: &dyn std::fmt::Displa
     }
 }
 
-/// Read the daemon's payout address when startup requires one.
+/// Use the stored mining address if the wallet daemon is temporarily unavailable.
 async fn reach_wallet(
     config: &Config,
     wallet: &Wallet,
     network: Network,
     chain_id: Hash384,
+    ran_before: bool,
 ) -> Result<Option<String>> {
+    if ran_before {
+        return match tokio::time::timeout(
+            STORED_WALLET_WAIT,
+            wallet.checked_address(network, chain_id),
+        )
+        .await
+        {
+            Ok(Ok(address)) => Ok(Some(address)),
+            Ok(Err(
+                error @ (CheckError::OtherChain { .. }
+                | CheckError::Wallet(WalletError::Rpc { .. })),
+            )) => Err(error.into()),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    "the wallet daemon {} does not answer: {error}; mining goes on to the stored pool address, payouts wait for the daemon",
+                    config.wallet
+                );
+                Ok(None)
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "the wallet daemon {} does not answer within {} s; mining goes on to the stored pool address, payouts wait for the daemon",
+                    config.wallet,
+                    STORED_WALLET_WAIT.as_secs()
+                );
+                Ok(None)
+            }
+        };
+    }
     let mut attempt = 1;
     loop {
         match wallet.checked_address(network, chain_id).await {

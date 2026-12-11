@@ -83,6 +83,53 @@ fn retiring_a_template_ends_its_jobs() {
 }
 
 #[test]
+fn a_stale_share_needs_its_receipt_only_for_a_taken_nonce_or_a_foreign_job() {
+    let work = work([u8::MAX; 32], 10);
+    let mut book = JobBook::default();
+    book.insert(job(1, &work));
+    assert!(book.claim(Hash384([1; 48]), [5; 32], 10).is_ok());
+    book.retire_template(work.template.id);
+    assert!(book.may_be_credited(Hash384([1; 48]), [5; 32]));
+    assert!(!book.may_be_credited(Hash384([1; 48]), [6; 32]));
+    assert!(book.may_be_credited(Hash384([9; 48]), [6; 32]));
+}
+
+#[test]
+fn a_nonce_taken_for_a_prepared_successor_still_needs_its_receipt() {
+    let mut book = JobBook::default();
+    book.took(Hash384([7; 48]), [5; 32]);
+    book.note_removal(Hash384([7; 48]), "standby_discarded");
+    assert!(book.may_be_credited(Hash384([7; 48]), [5; 32]));
+    assert!(!book.may_be_credited(Hash384([7; 48]), [6; 32]));
+}
+
+#[test]
+fn a_job_gone_from_the_recent_removals_is_looked_up_again() {
+    let work = work([u8::MAX; 32], 10);
+    let mut book = JobBook::default();
+    book.insert(job(1, &work));
+    assert!(book.claim(Hash384([1; 48]), [5; 32], 10).is_ok());
+    book.retire_template(work.template.id);
+    for id in 0..RECENT_REMOVALS as u8 {
+        book.note_removal(Hash384([100 + id; 48]), "standby_discarded");
+    }
+    assert!(book.may_be_credited(Hash384([1; 48]), [6; 32]));
+}
+
+#[test]
+fn a_job_whose_nonces_no_longer_fit_is_always_looked_up() {
+    let mut book = JobBook::default();
+    for taken in 0..MAX_TAKEN_SHARES as u64 {
+        let mut nonce = [0; 32];
+        nonce[..8].copy_from_slice(&taken.to_be_bytes());
+        book.took(Hash384([1; 48]), nonce);
+    }
+    book.took(Hash384([2; 48]), [5; 32]);
+    book.note_removal(Hash384([2; 48]), "standby_discarded");
+    assert!(book.may_be_credited(Hash384([2; 48]), [6; 32]));
+}
+
+#[test]
 fn issue_numbers_never_repeat() {
     let mut book = JobBook::default();
     let first = book.next_issue();

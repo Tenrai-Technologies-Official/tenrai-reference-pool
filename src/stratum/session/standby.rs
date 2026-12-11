@@ -1,6 +1,7 @@
 use super::{
-    AsyncRead, AsyncWrite, Hash384, Job, JobNotice, MAX_STANDBY_WINDOW, Mode, PendingWork, Result,
-    ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work, target_for,
+    AsyncRead, AsyncWrite, Hash384, Job, JobBook, JobNotice, MAX_STANDBY_WINDOW, PendingWork,
+    Result, ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work,
+    target_for,
 };
 use crate::work::FillerUpdates;
 use std::{
@@ -52,9 +53,11 @@ impl Standby {
         !self.ready.is_empty()
     }
 
-    pub(super) fn discard(&mut self) {
+    pub(super) fn discard(&mut self, jobs: &mut JobBook) {
         self.pending = None;
-        self.ready.clear();
+        for prepared in self.ready.drain(..) {
+            jobs.note_removal(prepared.job.id, "standby_discarded");
+        }
         self.transaction_candidate = false;
     }
 
@@ -117,8 +120,9 @@ where
         if tail.template.registration_height != self.hub.registration_height() {
             return;
         }
+        // Two empty successors stay ready below a probe; a smaller window keeps what room it has.
         let probe_transactions = self.standby.transaction_candidate
-            && self.standby.ready.len() >= 2
+            && self.standby.ready.len() >= self.standby.window.saturating_sub(1).min(2)
             && self
                 .work
                 .as_ref()
@@ -153,32 +157,20 @@ where
         }
     }
 
+    /// Lease transaction work for native miners. Browser sessions keep empty successors.
     fn transaction_standby_enabled(&self) -> bool {
-        self.standby.window >= 3
-            && self.mode == Mode::Pplns
-            && matches!(&self.wire, Wire::V1(_) | Wire::V2(_))
+        self.standby.window >= 1 && matches!(&self.wire, Wire::V1(_) | Wire::V2(_))
     }
 
-    pub(in crate::stratum) fn refill_while_recording(
-        &mut self,
-        job: &Job,
-        block: bool,
-        retargeted: bool,
-    ) -> (bool, bool) {
-        if self.standby.window <= 1
-            || retargeted
-            || self.current_job != Some(job.id)
-            || job.work.template.registration_height != self.hub.registration_height()
+    /// A share on the current job keeps a wide standby window filled.
+    pub(in crate::stratum) fn refill_standby(&mut self, job: &Job, retargeted: bool) {
+        if self.standby.window > 1
+            && !retargeted
+            && self.current_job == Some(job.id)
+            && job.work.template.registration_height == self.hub.registration_height()
         {
-            return (false, false);
-        }
-        let armed_for_block = block && !self.standby.armed;
-        if armed_for_block {
-            self.arm_standby(job);
-        } else {
             self.request_standby();
         }
-        (self.standby.pending.is_some(), armed_for_block)
     }
 
     pub(in crate::stratum) fn filler_while_recording(
@@ -346,14 +338,37 @@ where
             })
     }
 
-    /// Promotes the successor and reports whether the commit can arm a transaction probe.
-    pub(in crate::stratum) fn hand_over_early(&mut self, job: &Job) -> (Option<JobNotice>, bool) {
+    /// Logs whether the prepared successor can take over immediately.
+    pub(in crate::stratum) fn trace_hand_over(&self, early: bool, blocks: usize) {
+        tracing::debug!(
+            target: "tenrai_pool::job_timing",
+            early,
+            blocks,
+            prepared = self.standby.ready.len(),
+            recording = self.recording.is_some(),
+            receipts = self.receipts.len(),
+            "pool block hand-over"
+        );
+    }
+
+    /// Advances the job and reports whether the commit can arm a transaction probe.
+    pub(in crate::stratum) fn hand_over_early(
+        &mut self,
+        job: &Job,
+        delivered: Option<Arc<Work>>,
+        retargeted: bool,
+    ) -> (Option<JobNotice>, bool) {
         let armed = self.standby.armed;
         let template = &job.work.template;
         if template.transactions == 0 {
             self.spent_empty = Some(template.id);
         }
-        let notice = self.promote_standby(template.id, job.id, None, false);
+        // A new share target makes the prepared successors' targets stale.
+        let notice = if retargeted {
+            None
+        } else {
+            self.promote_standby(template.id, job.id, delivered, false)
+        };
         if notice.is_none() {
             self.retire(template.id);
         }
@@ -377,6 +392,7 @@ where
             .as_ref()
             .filter(|work| work.template.id == template)?;
         self.standby.track(active);
+        let offered = !self.standby.ready.is_empty();
         let PreparedJob {
             replaces,
             job,
@@ -395,6 +411,9 @@ where
                     != target_for(u128::from(self.vardiff.difficulty()))
                         .max(job.work.template.target)
         {
+            if offered {
+                self.jobs.note_removal(job.id, "standby_discarded");
+            }
             return None;
         }
         self.standby.track(&job.work);

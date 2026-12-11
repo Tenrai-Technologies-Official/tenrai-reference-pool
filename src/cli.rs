@@ -317,6 +317,25 @@ pub struct Cli {
     pub db: PathBuf,
     #[arg(
         long,
+        value_name = "MS",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u64).range(0..=1000),
+        help = "Gather database writes for this many milliseconds; 0 keeps default commit timing"
+    )]
+    pub commit_bundle_ms: u64,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "File holding a commit window in milliseconds that replaces --commit-bundle-ms while it exists; read again when it changes"
+    )]
+    pub commit_bundle_file: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Restore the previous database schema, then exit; requires the pool to be stopped"
+    )]
+    pub downgrade_database: bool,
+    #[arg(
+        long,
         value_name = "DAYS",
         default_value_t = 0,
         help = "Keep the PPLNS split of a block this many days after its reward is credited, for the block page; 0 drops it then"
@@ -439,7 +458,8 @@ fn create_default(path: &Path, command: &clap::Command) -> std::io::Result<bool>
         let Some(long) = arg.get_long() else {
             continue;
         };
-        if arg.is_hide_set() || matches!(long, "config" | "help" | "version") {
+        if arg.is_hide_set() || matches!(long, "config" | "help" | "version" | "downgrade-database")
+        {
             continue;
         }
         let value = if !arg.get_action().takes_values() {

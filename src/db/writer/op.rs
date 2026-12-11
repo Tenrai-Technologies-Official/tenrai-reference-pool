@@ -19,6 +19,10 @@ impl Op {
         ) || self.block_retry()
     }
 
+    pub(super) const fn immediate(&self) -> bool {
+        matches!(self, Self::Shutdown(_) | Self::Flush(_))
+    }
+
     /// Written with a full sync: found blocks and payouts cannot be read back from the chain.
     pub(super) const fn durable(&self) -> bool {
         if self.block_retry() {

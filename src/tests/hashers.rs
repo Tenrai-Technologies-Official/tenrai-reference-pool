@@ -219,6 +219,14 @@ async fn the_next_epoch_is_built_ahead_when_memory_allows() {
     assert!(hashers.get(1).unwrap().is_full());
 }
 
+#[test]
+fn an_early_build_takes_a_quarter_of_the_threads_until_half_the_window_is_left() {
+    assert_eq!(early_threads(3, PREFETCH_HEIGHTS), 1);
+    assert_eq!(early_threads(8, PREFETCH_HEIGHTS / 2 + 1), 2);
+    assert_eq!(early_threads(8, PREFETCH_HEIGHTS / 2), 8);
+    assert_eq!(early_threads(1, PREFETCH_HEIGHTS), 1);
+}
+
 #[tokio::test]
 async fn the_last_epoch_goes_shortly_after_the_change() {
     let hashers = hashers(TenQMode::Light, || None);

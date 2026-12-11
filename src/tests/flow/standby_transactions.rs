@@ -62,10 +62,15 @@ async fn confirm(client: &mut Client, jobs: &mut VecDeque<Value>, id: u64) {
 }
 
 async fn prepare(rig: &Rig) -> (Client, VecDeque<Value>) {
-    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    prepare_on(rig, 0, 6).await
+}
+
+/// A native miner on `listener` (0 PPLNS, 1 SOLO) with a standby window of `window` jobs.
+async fn prepare_on(rig: &Rig, listener: usize, window: usize) -> (Client, VecDeque<Value>) {
+    let mut client = Client::connect(rig.config.listeners[listener].address.port()).await;
     client.login(&format!("{}.rig", address(8))).await;
     assert_eq!(
-        client.call("mining.enable_standby", json!([6])).await["result"],
+        client.call("mining.enable_standby", json!([window])).await["result"],
         true
     );
     let offered = client.submit_block().await;
@@ -73,7 +78,7 @@ async fn prepare(rig: &Rig) -> (Client, VecDeque<Value>) {
     for offer in offered {
         append(&mut jobs, &offer);
     }
-    fill_window(&mut client, &mut jobs, 7).await;
+    fill_window(&mut client, &mut jobs, window + 1).await;
     (client, jobs)
 }
 
@@ -119,9 +124,18 @@ async fn get_browser_job(url: &str, origin: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_durable_native_winner_gets_one_exclusive_leased_tail() {
+    exclusive_leased_tail(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_solo_winner_gets_one_exclusive_leased_tail_too() {
+    exclusive_leased_tail(1).await;
+}
+
+async fn exclusive_leased_tail(listener: usize) {
     let rig = rig().await;
     let (stop, pool) = start(&rig.config);
-    let (mut client, mut jobs) = prepare(&rig).await;
+    let (mut client, mut jobs) = prepare_on(&rig, listener, 6).await;
     let before = {
         let mut chain = rig.node.chain.lock().unwrap();
         chain.leased = true;
@@ -417,20 +431,21 @@ async fn an_expired_or_old_cut_tail_cannot_replace_its_confirmed_parent() {
         } else {
             rig.node.cut(&[]);
         }
-        let mut accepted = false;
-        loop {
+        // The next job may come before the block's answer.
+        let (mut accepted, mut moved) = (false, false);
+        while !moved || (expires && !accepted) {
             let row = client.read().await;
             if row["id"] == id {
                 assert_eq!(row["result"], true, "{row}");
                 accepted = true;
-            } else if row["method"] == "mining.notify" {
+            } else if row["method"] == "mining.notify" && !moved {
                 let offer = &row["params"];
                 assert_ne!(offer["job_id"], tail["job_id"]);
                 if expires
                     || offer["registration_height"].as_u64() > tail["registration_height"].as_u64()
                 {
                     assert!(!is_leased(offer));
-                    break;
+                    moved = true;
                 }
             }
         }
@@ -450,6 +465,47 @@ async fn an_expired_or_old_cut_tail_cannot_replace_its_confirmed_parent() {
             prior
         };
         assert_eq!(client.call("mining.submit", replay).await["result"], true);
+        let _ = stop.send(());
+        pool.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_window_gets_one_leased_successor_after_a_win() {
+    for (listener, window) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+        let rig = rig().await;
+        let (stop, pool) = start(&rig.config);
+        let (mut client, mut jobs) = prepare_on(&rig, listener, window).await;
+        rig.node.chain.lock().unwrap().leased = true;
+        let mut next_id = 7001;
+        while !jobs.iter().any(is_leased) {
+            assert!(
+                next_id < 7006,
+                "window {window} on {listener} never got a leased successor"
+            );
+            submit(&mut client, &jobs, next_id).await;
+            confirm(&mut client, &mut jobs, next_id).await;
+            fill_window(&mut client, &mut jobs, window + 1).await;
+            next_id += 1;
+        }
+        assert_eq!(jobs.iter().filter(|job| is_leased(job)).count(), 1);
+        while !is_leased(jobs.front().unwrap()) {
+            submit(&mut client, &jobs, next_id).await;
+            confirm(&mut client, &mut jobs, next_id).await;
+            next_id += 1;
+        }
+        let (_, block) = submit(&mut client, &jobs, next_id).await;
+        loop {
+            let answer = client.read().await;
+            if answer["id"] == next_id {
+                assert_eq!(answer["result"], true, "{answer}");
+                break;
+            }
+        }
+        until("the leased block is delivered", async || {
+            rig.node.candidates().contains(&block).then_some(())
+        })
+        .await;
         let _ = stop.send(());
         pool.await.unwrap().unwrap();
     }

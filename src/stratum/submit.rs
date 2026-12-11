@@ -1,7 +1,7 @@
 use super::{
     jobs::Job,
     protocol::{RejectReason, ServerMessage},
-    session::{Receipt, Recording, Session, ShareReceipt},
+    session::{Receipt, Session, ShareReceipt},
 };
 use crate::{
     chain::{Hash384, domain_hash},
@@ -70,72 +70,15 @@ where
             }
         };
         if accepted.block {
-            if !retargeted && self.hands_over_early(&accepted.job, accepted.job.id, 0) {
-                return self.record_early_block(id, key, accepted).await;
-            }
-            // Settle earlier replies before selecting a successor.
-            self.settle().await?;
             if self.is_empty_burst_job(accepted.job.id) {
+                self.trace_hand_over(false, 1);
+                // A burst's second block follows its durable first one.
+                self.settle().await?;
                 return self.record_empty_burst(id, accepted, retargeted).await;
             }
+            return self.record_block(id, key, accepted, retargeted).await;
         }
-        let (refill, armed_for_block) =
-            self.refill_while_recording(&accepted.job, accepted.block, retargeted);
-        let delivered = if accepted.block && !refill {
-            self.take_delivered_standby(accepted.job.id)
-        } else {
-            None
-        };
-        let prefetched = accepted.block
-            && !refill
-            && delivered.is_none()
-            && self.request_replacement(accepted.job.work.template.id);
-        let updates = self.filler_while_recording(&accepted.job, accepted.block, retargeted);
-        let request = self.accepted_work(&accepted, &key);
-        let Accepted {
-            job,
-            header,
-            block,
-            pending,
-        } = accepted;
-        let committing = match self.hub.writer.admit_claimed(request, pending) {
-            Ok(committing) => committing,
-            Err(AcceptanceError::Busy) => {
-                if prefetched {
-                    self.cancel_replacement();
-                }
-                return self.refuse_busy(id, job.id, &header).await;
-            }
-            Err(AcceptanceError::Unknown(error)) => {
-                bail!("share outcome unknown; reconnect and retry the same proof: {error}")
-            }
-        };
-        if block {
-            self.recording = Some(Recording::new(updates, false));
-        }
-        let share = ShareReceipt {
-            id,
-            key,
-            job,
-            block,
-            retargeted,
-            refill,
-            armed_for_block,
-            delivered,
-            early: false,
-        };
-        self.receipts
-            .push_back(Receipt::Share(committing, Box::new(share)));
-        Ok(())
-    }
-
-    /// Sends the prepared successor early. The reply and block relay wait for the durable commit.
-    async fn record_early_block(
-        &mut self,
-        id: Value,
-        key: WorkerKey,
-        accepted: Accepted,
-    ) -> Result<()> {
+        self.refill_standby(&accepted.job, retargeted);
         let request = self.accepted_work(&accepted, &key);
         let Accepted {
             job,
@@ -150,17 +93,56 @@ where
                 bail!("share outcome unknown; reconnect and retry the same proof: {error}")
             }
         };
-        let (notice, probes) = self.hand_over_early(&job);
+        let share = ShareReceipt {
+            id,
+            key,
+            job,
+            block,
+            retargeted,
+            probes: false,
+        };
+        self.receipts
+            .push_back(Receipt::Share(committing, Box::new(share)));
+        Ok(())
+    }
+
+    /// Sends the next job immediately. The reply and block relay wait for the durable commit.
+    async fn record_block(
+        &mut self,
+        id: Value,
+        key: WorkerKey,
+        accepted: Accepted,
+        retargeted: bool,
+    ) -> Result<()> {
+        let early = !retargeted && self.hands_over_early(&accepted.job, accepted.job.id, 0);
+        self.trace_hand_over(early, 1);
+        let delivered = if early || retargeted {
+            None
+        } else {
+            self.take_delivered_standby(accepted.job.id)
+        };
+        let request = self.accepted_work(&accepted, &key);
+        let Accepted {
+            job,
+            header,
+            block,
+            pending,
+        } = accepted;
+        let committing = match self.hub.writer.admit_claimed(request, pending) {
+            Ok(committing) => committing,
+            Err(AcceptanceError::Busy) => return self.refuse_busy(id, job.id, &header).await,
+            Err(AcceptanceError::Unknown(error)) => {
+                bail!("share outcome unknown; reconnect and retry the same proof: {error}")
+            }
+        };
+        let (notice, probes) = self.hand_over_early(&job, delivered, retargeted);
         let share = ShareReceipt {
             id,
             key,
             job,
             block,
             retargeted: false,
-            refill: false,
-            armed_for_block: !probes,
-            delivered: None,
-            early: true,
+            probes,
         };
         self.receipts
             .push_back(Receipt::Share(committing, Box::new(share)));
@@ -194,11 +176,14 @@ where
         retargeted: bool,
     ) -> Result<()> {
         self.settle().await?;
-        if matches!(
-            reason,
-            RejectReason::StaleJob | RejectReason::Duplicate | RejectReason::Malformed
-        ) && let (Some(job), Ok(bytes)) = (Hash384::from_hex(job_id), hex::decode(nonce))
+        // Look up receipts for previously seen nonces or jobs from another connection.
+        if let (Some(job), Ok(bytes)) = (Hash384::from_hex(job_id), hex::decode(nonce))
             && let Ok(nonce) = <[u8; 32]>::try_from(bytes.as_slice())
+            && match reason {
+                RejectReason::StaleJob => self.jobs.may_be_credited(job, nonce),
+                RejectReason::Duplicate | RejectReason::Malformed => true,
+                _ => false,
+            }
         {
             match self
                 .hub
@@ -228,7 +213,7 @@ where
         Ok(())
     }
 
-    /// Answers a share once its commit succeeded and, for a block, hands over its successor.
+    /// Answers a share once its commit succeeded; a block's successor went out before it.
     pub(super) async fn finish_share(
         &mut self,
         share: ShareReceipt,
@@ -239,56 +224,24 @@ where
             job,
             block,
             retargeted,
-            refill,
-            armed_for_block,
-            delivered,
-            early,
+            probes,
             ..
         } = share;
         self.note_receipt(&receipt);
-        if early {
-            self.hub.stats.protocol_share(self.protocol, None);
-            self.send(ServerMessage::reply(id, Value::Bool(true)))
-                .await?;
-            if receipt.fresh && !armed_for_block {
+        self.hub.stats.protocol_share(self.protocol, None);
+        self.send(ServerMessage::reply(id, Value::Bool(true)))
+            .await?;
+        if block {
+            // Only a durable win leases a transaction successor.
+            if receipt.fresh && probes {
                 self.arm_transaction_standby();
             }
             return Ok(());
         }
-        let template = &job.work.template;
-        let mut promoted = false;
-        let mut retired = false;
-        let notice = if block {
-            let (template_id, leased) = (template.id, template.transactions > 0);
-            if !leased {
-                self.spent_empty = Some(template_id);
-            }
-            let delivered = if refill {
-                self.take_delivered_standby(job.id)
-            } else {
-                delivered
-            };
-            let notice = self.promote_standby(template_id, job.id, delivered, false);
-            promoted = notice.is_some();
-            retired = !promoted && self.retire(template_id);
-            notice
-        } else {
-            None
-        };
-        self.hub.stats.protocol_share(self.protocol, None);
-        self.send(ServerMessage::reply(id, Value::Bool(true)))
-            .await?;
-        if let Some(notice) = notice {
-            self.send(ServerMessage::Notify(notice)).await?;
-            if receipt.fresh && !retargeted && !armed_for_block {
-                self.arm_transaction_standby();
-            }
-        } else if retired {
-            self.fill().await?;
-        } else if !block && receipt.fresh && !retargeted {
+        if receipt.fresh && !retargeted {
             self.arm_standby(&job);
         }
-        if retargeted && !promoted {
+        if retargeted {
             self.reissue().await?;
         }
         Ok(())
@@ -406,6 +359,7 @@ where
             Err(Refused::Busy) => return (Err(RejectReason::RateLimited), false),
             Err(Refused::Pending) => return (Err(RejectReason::Duplicate), false),
         };
+        self.jobs.took(job.id, nonce);
         self.check_claimed(job, nonce, pending).await
     }
 

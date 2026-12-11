@@ -194,6 +194,8 @@ fn build_dataset(
         for (slot, chunk) in dataset.chunks_mut(per_thread).enumerate() {
             let first = slot * per_thread / tenq::ITEM_WORDS;
             scope.spawn(move || {
+                // Leave CPU time for live mining work.
+                tenrai_platform::step_back_this_thread();
                 let (items, _) = chunk.as_chunks_mut::<{ tenq::ITEM_WORDS }>();
                 for (offset, item) in items.iter_mut().enumerate() {
                     if offset.is_multiple_of(CHECK_ITEMS) && should_stop() {

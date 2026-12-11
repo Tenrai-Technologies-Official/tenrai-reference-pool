@@ -20,17 +20,15 @@ pub(in crate::stratum) enum Receipt {
     Batch(Committing<Vec<AcceptedReceipt>>, Box<BatchReceipt>),
 }
 
+/// A block's successor went out before its commit; the receipt only holds the answer.
 pub(in crate::stratum) struct ShareReceipt {
     pub(in crate::stratum) id: Value,
     pub(in crate::stratum) key: WorkerKey,
     pub(in crate::stratum) job: Job,
     pub(in crate::stratum) block: bool,
     pub(in crate::stratum) retargeted: bool,
-    pub(in crate::stratum) refill: bool,
-    pub(in crate::stratum) armed_for_block: bool,
-    pub(in crate::stratum) delivered: Option<Arc<Work>>,
-    /// The successor was sent before the commit.
-    pub(in crate::stratum) early: bool,
+    /// A promoted successor lets the durable win arm a transaction probe.
+    pub(in crate::stratum) probes: bool,
 }
 
 pub(in crate::stratum) struct BurstReceipt {
@@ -45,9 +43,8 @@ pub(in crate::stratum) struct BurstReceipt {
 pub(in crate::stratum) struct BatchReceipt {
     pub(super) key: WorkerKey,
     pub(super) jobs: Vec<(BlockSubmission, Job)>,
-    pub(super) retargeted: bool,
-    /// Early promotion status. `Some(true)` lets the commit arm a probe.
-    pub(super) early: Option<bool>,
+    /// Every proof's successor was promoted, so the commit can arm a probe.
+    pub(super) probes: bool,
 }
 
 /// While a block waits for its commit: the next-cut filler to switch to and a late burst offer.
@@ -92,7 +89,7 @@ impl Receipt {
         match self {
             Self::Share(_, share) => share.retargeted,
             Self::Burst(_, burst) => burst.retargeted,
-            Self::Batch(_, batch) => batch.retargeted,
+            Self::Batch(..) => false,
         }
     }
 

@@ -1,4 +1,6 @@
-use super::{choose_pool_address, passing, wait_for_mining_rates};
+use super::{
+    STORED_WALLET_WAIT, choose_pool_address, passing, reach_wallet, wait_for_mining_rates,
+};
 use crate::node::{NodeClient, NodeError};
 use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
 use std::sync::{
@@ -84,4 +86,49 @@ fn only_outages_and_busy_answers_are_asked_again() {
     assert!(passing(&NodeError::Busy));
     assert!(!passing(&status(StatusCode::NOT_FOUND)));
     assert!(!passing(&NodeError::Answer("not JSON".into())));
+}
+
+/// A wallet daemon whose port no longer listens, and a config that needs it for payouts.
+fn silent_wallet() -> (crate::Config, crate::wallet::Wallet) {
+    let token = crate::test_support::temp_path("start-token");
+    std::fs::write(&token, "secret\n").unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let url = format!("http://{address}/");
+    let args = [
+        "tenrai-pool",
+        "--wallet",
+        url.as_str(),
+        "--wallet-token-file",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .chain([token.clone().into_os_string()])
+    .collect();
+    let config = crate::Config::build(&crate::cli::parse(args).unwrap(), None).unwrap();
+    let _ = std::fs::remove_file(token);
+    assert!(config.wallet_check && config.payouts.enabled);
+    let wallet = crate::wallet::Wallet::new(config.wallet.clone(), "secret".into()).unwrap();
+    (config, wallet)
+}
+
+#[tokio::test]
+async fn a_pool_that_ran_before_mines_on_while_its_wallet_daemon_is_silent() {
+    let (config, wallet) = silent_wallet();
+    let chain = crate::test_support::CHAIN;
+    let network = crate::chain::Network::Development;
+    let started = std::time::Instant::now();
+    let reached = reach_wallet(&config, &wallet, network, chain, true)
+        .await
+        .unwrap();
+    assert!(reached.is_none(), "the stored address serves; payouts wait");
+    assert!(started.elapsed() < STORED_WALLET_WAIT * 4);
+    let first = reach_wallet(&config, &wallet, network, chain, false)
+        .await
+        .unwrap_err();
+    assert!(
+        first.to_string().contains("Payouts need it"),
+        "a first start still needs the daemon its payouts use: {first}"
+    );
 }

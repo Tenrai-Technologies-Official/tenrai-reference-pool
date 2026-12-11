@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::ATOMS_PER_TRAI as ATOMS;
 use rusqlite::OptionalExtension;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,13 @@ struct Daemon {
     supports_durable_deferral: bool,
     supports_compound_limit: bool,
     supports_payout_compound: bool,
+    supports_smallest_first: bool,
+    /// Compound answers name their transactions, which stay pending until a test settles them.
+    track_ids: bool,
+    tracked: Vec<(String, bool, u32)>,
+    next_id: u64,
+    targeted_per_call: usize,
+    general_per_call: usize,
     preflight: Option<Preflight>,
     pending_sends: u64,
     outputs: u64,
@@ -52,6 +60,12 @@ async fn serving_archive(
         supports_durable_deferral: false,
         supports_compound_limit: false,
         supports_payout_compound: false,
+        supports_smallest_first: false,
+        track_ids: false,
+        tracked: Vec::new(),
+        next_id: 0,
+        targeted_per_call: 1,
+        general_per_call: 1,
         preflight: None,
         pending_sends: 0,
         outputs: 9,
@@ -94,6 +108,12 @@ async fn serving_archive(
                         if daemon.supports_payout_compound {
                             status["compound_for_payout"] = json!(true);
                         }
+                        if daemon.supports_smallest_first {
+                            status["compound_smallest_first"] = json!(true);
+                        }
+                        if daemon.track_ids {
+                            status["pending_executable_compounds"] = json!(daemon.tracked.len());
+                        }
                         Some(Ok(status))
                     }
                     "outputs" => {
@@ -103,6 +123,35 @@ async fn serving_archive(
                             .map(|amount| json!({"amount":amount}))
                             .collect::<Vec<_>>();
                         Some(Ok(json!({"snapshot_complete":true,"outputs":outputs})))
+                    }
+                    "compound" if daemon.track_ids => {
+                        let targeted = request["params"]["payout_amount"].is_string();
+                        let wanted = if targeted {
+                            daemon.targeted_per_call
+                        } else {
+                            daemon.general_per_call
+                        };
+                        let room = request["params"]["max_open_transactions"]
+                            .as_u64()
+                            .map_or(usize::MAX, |limit| {
+                                (limit as usize).saturating_sub(daemon.tracked.len())
+                            });
+                        let mut sent = Vec::new();
+                        for _ in 0..wanted.min(room) {
+                            daemon.next_id += 1;
+                            let id = format!("{:096x}", daemon.next_id);
+                            daemon.tracked.push((id.clone(), targeted, 0));
+                            sent.push(json!({"transaction": id}));
+                        }
+                        Some(Ok(json!({"transactions": sent})))
+                    }
+                    "pending" => {
+                        let pending = daemon
+                            .tracked
+                            .iter()
+                            .map(|(id, _, _)| json!({"transaction": id}))
+                            .collect::<Vec<_>>();
+                        Some(Ok(json!({"pending": pending})))
                     }
                     "compound" => {
                         let targeted = request["params"]["payout_amount"].is_string();
@@ -1007,7 +1056,6 @@ async fn overflowing_or_unstorable_recipient_totals_cannot_post_or_mark_attempte
 
 #[tokio::test]
 async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded() {
-    const ATOMS: u64 = 100_000_000;
     let path = test_support::temp_path("crowded-payout-goal").with_extension("sqlite");
     let journal = test_support::temp_path("crowded-payout-journal").with_extension("sqlite");
     let (base, daemon, server) = serving_archive(&path, &journal).await;
@@ -1198,6 +1246,225 @@ async fn a_payout_waiting_for_recovery_does_not_hold_back_compounding() {
             .iter()
             .all(|call| call["recovery_only"] == true)
     );
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+/// A pool with a crowded wallet whose daemon merges the smallest outputs first, ten compounds open.
+async fn crowded_smallest_first(
+    label: &str,
+) -> (
+    Payouts,
+    std::thread::JoinHandle<()>,
+    Arc<Mutex<Daemon>>,
+    tokio::task::JoinHandle<()>,
+    std::path::PathBuf,
+) {
+    let path = test_support::temp_path(label).with_extension("sqlite");
+    let journal = test_support::temp_path(label).with_extension("journal.sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.supports_compound_limit = true;
+        state.supports_payout_compound = true;
+        state.supports_smallest_first = true;
+        state.outputs = 5_550_000;
+        state.executable_compounds_open = Some(10);
+    }
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.compound_above = 1_000;
+    payouts.settings.compound_open = 128;
+    (payouts, writer, daemon, server, journal)
+}
+
+fn compound_calls(daemon: &Mutex<Daemon>) -> Vec<Value> {
+    daemon
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "compound")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_crowded_wallet_merges_its_smallest_outputs_beside_an_open_payout_wave() {
+    let (payouts, writer, daemon, server, journal) =
+        crowded_smallest_first("smallest-beside-goal").await;
+    let wave_id = "21".repeat(48);
+    {
+        let mut state = daemon.lock().unwrap();
+        state.track_ids = true;
+        state.tracked.push((wave_id.clone(), true, 0));
+    }
+    payouts.unresolved.lock().unwrap().goal_wave.insert(wave_id);
+    let scope = RequestScope {
+        archive_id: "69".repeat(32),
+        account: 0,
+        chain_id: test_support::CHAIN.to_hex(),
+    };
+    let payable = test_support::address(2);
+    payouts.remember_liquidity_goal(
+        [(payable.as_str(), 62_000 * ATOMS)].into_iter(),
+        8,
+        304_000 * ATOMS,
+        Some(1_096 * ATOMS),
+        &scope,
+    );
+    payouts.compound().await;
+    let compounds = compound_calls(&daemon);
+    assert_eq!(
+        compounds.len(),
+        1,
+        "an open payout wave no longer holds back merging"
+    );
+    assert_eq!(compounds[0]["params"]["smallest_first"], true);
+    assert!(compounds[0]["params"].get("payout_amount").is_none());
+    assert_eq!(compounds[0]["params"]["max_open_transactions"], 64);
+    assert!(
+        payouts.unresolved.lock().unwrap().liquidity_goal.is_some(),
+        "the payout goal still waits for its own wave"
+    );
+    {
+        let mut state = daemon.lock().unwrap();
+        state
+            .tracked
+            .extend((0..127).map(|id| (format!("{id:096x}"), false, 0)));
+        state.calls.clear();
+    }
+    payouts.compound().await;
+    assert!(
+        compound_calls(&daemon).is_empty(),
+        "nothing more at the open limit"
+    );
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn payouts_short_of_large_outputs_merge_the_largest_first_even_when_crowded() {
+    let (payouts, writer, daemon, server, journal) =
+        crowded_smallest_first("largest-when-short").await;
+    daemon.lock().unwrap().executable_compounds_open = Some(0);
+    payouts.unresolved.lock().unwrap().compound_requested = true;
+    payouts.compound().await;
+    let compounds = compound_calls(&daemon);
+    assert_eq!(compounds.len(), 1);
+    assert!(compounds[0]["params"].get("smallest_first").is_none());
+    assert!(compounds[0]["params"].get("payout_amount").is_none());
+    daemon.lock().unwrap().calls.clear();
+    payouts.compound().await;
+    let compounds = compound_calls(&daemon);
+    assert_eq!(
+        compounds.len(),
+        1,
+        "without a shortfall the crowded wallet merges its smallest"
+    );
+    assert_eq!(compounds[0]["params"]["smallest_first"], true);
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn a_wallet_below_the_compound_threshold_merges_nothing() {
+    let (payouts, writer, daemon, server, journal) =
+        crowded_smallest_first("smallest-quiet-wallet").await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.outputs = 1_000;
+        state.executable_compounds_open = Some(0);
+    }
+    payouts.compound().await;
+    assert!(compound_calls(&daemon).is_empty());
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn a_single_available_compound_slot_can_merge_small_inputs() {
+    let (mut payouts, writer, daemon, server, journal) =
+        crowded_smallest_first("smallest-single-slot").await;
+    payouts.settings.compound_open = 1;
+    daemon.lock().unwrap().executable_compounds_open = Some(0);
+    payouts.compound().await;
+    let compounds = compound_calls(&daemon);
+    assert_eq!(compounds.len(), 1);
+    assert_eq!(compounds[0]["params"]["smallest_first"], true);
+    assert_eq!(compounds[0]["params"]["max_open_transactions"], 1);
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn payout_waves_keep_their_turn_while_merging_never_lets_the_open_count_fall_to_zero() {
+    let (payouts, writer, daemon, server, journal) =
+        crowded_smallest_first("goal-under-merging").await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.track_ids = true;
+        state.executable_compounds_open = None;
+        state.targeted_per_call = 8;
+        state.general_per_call = 64;
+    }
+    let scope = RequestScope {
+        archive_id: "69".repeat(32),
+        account: 0,
+        chain_id: test_support::CHAIN.to_hex(),
+    };
+    let payable = test_support::address(2);
+    payouts.remember_liquidity_goal(
+        [(payable.as_str(), 62_000 * ATOMS)].into_iter(),
+        8,
+        304_000 * ATOMS,
+        Some(1_096 * ATOMS),
+        &scope,
+    );
+    for _ in 0..40 {
+        payouts.compound().await;
+        let mut state = daemon.lock().unwrap();
+        assert!(
+            state.tracked.len() <= 128,
+            "never more than --compound-open"
+        );
+        assert!(
+            state.tracked.iter().any(|(_, targeted, _)| !targeted),
+            "merging keeps compounds open in every round"
+        );
+        // Payout waves settle after two rounds, merges after five.
+        for entry in &mut state.tracked {
+            entry.2 += 1;
+        }
+        state
+            .tracked
+            .retain(|(_, targeted, age)| *age < if *targeted { 2 } else { 5 });
+    }
+    let compounds = compound_calls(&daemon);
+    let waves = compounds
+        .iter()
+        .filter(|call| call["params"]["payout_amount"].is_string())
+        .count();
+    assert!(waves >= 12, "{waves} waves toward the payout in 40 rounds");
+    assert!(compounds.iter().all(|call| {
+        call["params"]["payout_amount"].is_string()
+            || call["params"]["max_open_transactions"] == 128 - 64
+    }));
+    assert!(payouts.unresolved.lock().unwrap().liquidity_goal.is_some());
+    assert_eq!(effects(&journal), 0);
     drop(payouts);
     writer.join().unwrap();
     server.abort();

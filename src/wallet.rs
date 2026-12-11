@@ -7,6 +7,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -108,6 +109,9 @@ pub struct Status {
     pub compound_open_limit: bool,
     #[serde(default)]
     pub compound_for_payout: bool,
+    /// The daemon can merge the smallest outputs first.
+    #[serde(default)]
+    pub compound_smallest_first: bool,
 }
 
 /// Daemon archive, account and chain binding from fresh status.
@@ -539,12 +543,14 @@ impl Wallet {
     }
 
     /// Merges the outputs of each wallet address into one; returns the transactions sent.
+    /// `smallest_first` goes only to daemons whose status offers it.
     pub async fn compound(
         &self,
         fee: &str,
         max_open: Option<u64>,
         payout_amount: Option<u64>,
-    ) -> Result<usize, WalletError> {
+        smallest_first: bool,
+    ) -> Result<Compounded, WalletError> {
         let mut parameters = json!({"fee": fee});
         if let Some(limit) = max_open {
             parameters["max_open_transactions"] = json!(limit);
@@ -552,12 +558,40 @@ impl Wallet {
         if let Some(amount) = payout_amount {
             parameters["payout_amount"] = json!(crate::config::format_trai(amount));
         }
+        if smallest_first {
+            parameters["smallest_first"] = json!(true);
+        }
         let document = self.call("compound", parameters).await?;
-        Ok(document
-            .get("transactions")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len))
+        let sent = document.get("transactions").and_then(Value::as_array);
+        Ok(Compounded {
+            sent: sent.map_or(0, Vec::len),
+            transactions: sent
+                .into_iter()
+                .flatten()
+                .filter_map(|sent| sent.get("transaction").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect(),
+        })
     }
+
+    /// Transaction IDs the daemon still tracks as pending.
+    pub async fn pending_transactions(&self) -> Result<BTreeSet<String>, WalletError> {
+        let document = self.call("pending", json!({})).await?;
+        Ok(document
+            .get("pending")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.get("transaction").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+/// Transaction count and IDs reported by the daemon.
+pub struct Compounded {
+    pub sent: usize,
+    pub transactions: Vec<String>,
 }
 
 fn atoms(text: &str) -> Result<u64, WalletError> {

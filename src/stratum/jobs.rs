@@ -1,7 +1,7 @@
 use super::protocol::RejectReason;
 use crate::{chain::Hash384, work::Work};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -9,6 +9,8 @@ use std::{
 pub const SESSION_JOBS: usize = 8;
 const MAX_SEEN_SHARES: usize = 4_096;
 const RECENT_REMOVALS: usize = 2 * SESSION_JOBS;
+/// Nonces kept for the open, prepared and lately removed jobs to answer their stale shares.
+const MAX_TAKEN_SHARES: usize = MAX_SEEN_SHARES;
 
 #[derive(Clone)]
 pub struct Job {
@@ -27,6 +29,11 @@ pub struct JobBook {
     order: VecDeque<Hash384>,
     removed: VecDeque<(Hash384, &'static str)>,
     seen: HashSet<(Hash384, [u8; 32])>,
+    /// Nonces seen on active, prepared and recently retired jobs.
+    taken: HashMap<Hash384, HashSet<[u8; 32]>>,
+    taken_count: usize,
+    /// Jobs whose nonces no longer fitted into `MAX_TAKEN_SHARES`.
+    untracked: HashSet<Hash384>,
     next_issue: u64,
 }
 
@@ -75,11 +82,39 @@ impl JobBook {
         }
         let job = job.clone();
         self.seen.insert((id, nonce));
+        self.took(id, nonce);
         Ok(job)
     }
 
     pub fn release(&mut self, id: Hash384, nonce: [u8; 32]) {
         self.seen.remove(&(id, nonce));
+    }
+
+    /// Records a nonce this connection took for a job, also one for a prepared successor.
+    pub fn took(&mut self, id: Hash384, nonce: [u8; 32]) {
+        if self.untracked.contains(&id) {
+            return;
+        }
+        if self.taken_count >= MAX_TAKEN_SHARES {
+            self.untracked.insert(id);
+            return;
+        }
+        if self.taken.entry(id).or_default().insert(nonce) {
+            self.taken_count += 1;
+        }
+    }
+
+    /// A receipt can exist for a seen nonce or a job from another session.
+    pub fn may_be_credited(&self, id: Hash384, nonce: [u8; 32]) -> bool {
+        let issued = self.jobs.contains_key(&id)
+            || self.taken.contains_key(&id)
+            || self.removed.iter().any(|(job, _)| *job == id);
+        !issued
+            || self.untracked.contains(&id)
+            || self
+                .taken
+                .get(&id)
+                .is_some_and(|nonces| nonces.contains(&nonce))
     }
 
     /// A body can carry only one block, so jobs on the same template end.
@@ -120,13 +155,26 @@ impl JobBook {
 
     fn remove(&mut self, id: Hash384, reason: &'static str) {
         if self.jobs.remove(&id).is_some() {
-            if self.removed.len() == RECENT_REMOVALS {
-                self.removed.pop_front();
-            }
-            self.removed.push_back((id, reason));
+            self.note_removal(id, reason);
             self.order.retain(|known| *known != id);
             self.seen.retain(|(job, _)| *job != id);
         }
+    }
+    pub(super) fn note_removal(&mut self, id: Hash384, reason: &'static str) {
+        if self.removed.len() == RECENT_REMOVALS
+            && let Some((oldest, _)) = self.removed.pop_front()
+            && !self.jobs.contains_key(&oldest)
+        {
+            self.forget(oldest);
+        }
+        self.removed.push_back((id, reason));
+    }
+
+    fn forget(&mut self, id: Hash384) {
+        if let Some(nonces) = self.taken.remove(&id) {
+            self.taken_count -= nonces.len();
+        }
+        self.untracked.remove(&id);
     }
 }
 

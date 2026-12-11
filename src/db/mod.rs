@@ -1,6 +1,8 @@
 pub mod accepted;
+pub mod bundle;
 mod checkpoint;
 mod money;
+mod payload_layout;
 mod process_owner;
 mod worker_lifetime;
 pub use worker_lifetime::WorkerId;
@@ -18,6 +20,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub use payload_layout::downgrade_to_hex;
 pub use writer::{BlockCredit, NewBlock, Op, Writer};
 
 /// Hold the OS lease across physical work, even after async cancellation.
@@ -27,8 +30,9 @@ pub(crate) struct ProcessLease {
 }
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 5;
-const PREVIOUS_SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
+const PREVIOUS_SCHEMA_VERSION: i64 = 5;
+const MIN_SUPPORTED_SCHEMA: i64 = 4;
 const READERS: usize = 4;
 /// Checkpoint on a separate connection to keep writes moving.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
@@ -113,6 +117,14 @@ impl PayoutStatus {
 }
 
 pub fn open(path: &Path) -> Result<(Writer, Reader, std::thread::JoinHandle<()>)> {
+    open_with(path, bundle::CommitBundle::default())
+}
+
+/// As [`open`], with the writer gathering each commit for the window `bundle` holds.
+pub fn open_with(
+    path: &Path,
+    bundle: bundle::CommitBundle,
+) -> Result<(Writer, Reader, std::thread::JoinHandle<()>)> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -127,7 +139,9 @@ pub fn open(path: &Path) -> Result<(Writer, Reader, std::thread::JoinHandle<()>)
     let ids = BlockIds::load(&connection)?;
     let checkpoints = checkpoint::Owner::start(connect(path, false)?, path, Some(process_owner))?;
     let reader = Reader::new(path, ids.clone(), Arc::clone(&checkpoints))?;
-    let (writer, thread) = Writer::start(connection, ids, checkpoints)?;
+    #[cfg(test)]
+    bundle::apply_test_window(&bundle);
+    let (writer, thread) = Writer::start(connection, ids, checkpoints, bundle)?;
     Ok((writer, reader, thread))
 }
 
@@ -153,13 +167,15 @@ pub fn connect(path: &Path, read_only: bool) -> Result<Connection> {
         connection.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)?;
     }
     connection.pragma_update(None, "temp_store", "FILE")?;
-    connection.pragma_update(None, "cache_size", -16_384)?;
+    // A commit walks the large tables' indexes; each reader keeps a small cache of its own.
+    let cache_kib: i64 = if read_only { 16_384 } else { 262_144 };
+    connection.pragma_update(None, "cache_size", -cache_kib)?;
     Ok(connection)
 }
 
 fn migrate(connection: &mut Connection) -> Result<()> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !matches!(version, 0 | PREVIOUS_SCHEMA_VERSION | SCHEMA_VERSION) {
+    if !matches!(version, 0 | MIN_SUPPORTED_SCHEMA..=SCHEMA_VERSION) {
         bail!(
             "the database has schema version {version}; this pool reads version {SCHEMA_VERSION}"
         );
@@ -174,12 +190,15 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(SCHEMA)?;
+    if payload_layout::holds_hex(&transaction)? {
+        payload_layout::to_bytes(&transaction)?;
+    }
     money::validate(&transaction)?;
     worker_lifetime::validate(&transaction)?;
     // Validate the work layout before updating the schema version.
     transaction.prepare("SELECT progress FROM blocks LIMIT 0")?;
     transaction.prepare("SELECT job_id,nonce FROM accepted_work LIMIT 0")?;
-    transaction.prepare("SELECT retry_height,retry_at FROM found_payload LIMIT 0")?;
+    transaction.prepare("SELECT retry_height,retry_at,body FROM found_payload LIMIT 0")?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
@@ -339,7 +358,7 @@ impl Reader {
     {
         let query_pool = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
-            // Drop the pool reference before returning the slot.
+            // Hold the slot until the blocking query releases the pool, even after cancellation.
             let _permit = permit;
             let pool = query_pool;
             let connection = match pool.idle.lock().ok().and_then(|mut idle| idle.pop()) {

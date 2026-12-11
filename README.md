@@ -53,6 +53,14 @@ Payouts require a daemon that reports `durable_request_ids: true`. The pool reco
 
 Stop the pool and wallet daemon before copying or restoring their state. Keep the pool database with the matching wallet vault, `.pending.json`, `.pending/`, `.requests.json` and `.requests.json.sqlite3` files. Include any SQLite journal files and preserve owner-only access.
 
+Schema 6 stores block bodies as bytes. The pool migrates schema 4 and 5 in one transaction.
+To roll back to the previous release, stop the pool and run the new binary with
+`--db <file> --downgrade-database` to restore schema 5.
+
+For busy pools, `--commit-bundle-ms` batches SQLite writes within a configurable
+window. The default `0` keeps the standard commit timing. `--commit-bundle-file`
+can override the window at runtime. Share acknowledgements still wait for commit.
+
 ## Website and metrics
 
 Bind the website and WebSocket listeners to loopback behind a TLS reverse proxy. Set `X-Real-IP` from the client connection, configure `--ws-origin` for browser miners and keep `/metrics` private. See the [nginx example](deploy/nginx/pool.tenrai-technologies.org.conf).

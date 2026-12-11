@@ -901,6 +901,15 @@ pub struct Hashers {
     retried: Mutex<BTreeMap<u32, Instant>>,
 }
 
+/// Use fewer threads while more than half of the prefetch window remains.
+fn early_threads(threads: usize, left: u64) -> usize {
+    if left.saturating_mul(2) > PREFETCH_HEIGHTS {
+        threads.div_ceil(4)
+    } else {
+        threads
+    }
+}
+
 /// A missing memory estimate allows the build to proceed.
 fn free_memory() -> Option<u64> {
     tenrai_platform::available_memory_bytes().ok()
@@ -971,7 +980,7 @@ impl Hashers {
         if let Some(hasher) = self.get(epoch) {
             return Ok(hasher);
         }
-        let (hasher, _) = self.build(epoch, None, None).await?;
+        let (hasher, _) = self.build(epoch, None, None, self.threads).await?;
         self.lifetime.ensure_open()?;
         Ok(self.keep(hasher))
     }
@@ -990,8 +999,9 @@ impl Hashers {
         epoch: u32,
         spare: Option<u64>,
         cached: Option<Arc<Hasher>>,
+        threads: usize,
     ) -> Result<(Hasher, Option<Missing>)> {
-        let (profile, chain, threads, free) = (self.profile, self.chain, self.threads, self.free);
+        let (profile, chain, free) = (self.profile, self.chain, self.free);
         let started = Instant::now();
         let lease = self.lifetime.begin().await?;
         let lifetime = Arc::clone(&self.lifetime);
@@ -1086,20 +1096,21 @@ impl Hashers {
         };
         let current_lacks_dataset = self.lacks_dataset(&current);
         if current_lacks_dataset && self.retry_due(epoch) {
-            self.in_background(epoch, false);
+            self.in_background(epoch, false, self.threads);
             return;
         }
         let Some(next) = epoch.checked_add(1) else {
             return;
         };
-        let near = epoch_start(next).saturating_sub(height) <= PREFETCH_HEIGHTS;
+        let left = epoch_start(next).saturating_sub(height);
+        let near = left <= PREFETCH_HEIGHTS;
         if self.prefetch
             && near
             && self.get(next).is_none_or(|hasher| {
                 !current_lacks_dataset && self.lacks_dataset(&hasher) && self.retry_due(next)
             })
         {
-            self.in_background(next, true);
+            self.in_background(next, true, early_threads(self.threads, left));
         }
     }
 
@@ -1115,7 +1126,7 @@ impl Hashers {
         })
     }
 
-    fn in_background(self: &Arc<Self>, epoch: u32, ahead: bool) {
+    fn in_background(self: &Arc<Self>, epoch: u32, ahead: bool, threads: usize) {
         let hashers = Arc::clone(self);
         self.lifetime.spawn_prefetch(move |previous| async move {
             if let Some(previous) = previous
@@ -1123,7 +1134,7 @@ impl Hashers {
             {
                 tracing::warn!("previous TenQ setup stopped: {error}");
             }
-            if let Err(error) = hashers.prepare(epoch, ahead).await
+            if let Err(error) = hashers.prepare(epoch, ahead, threads).await
                 && !hashers.lifetime.closed()
             {
                 tracing::warn!("cannot prepare TenQ epoch {epoch}: {error:#}");
@@ -1132,7 +1143,7 @@ impl Hashers {
     }
 
     /// Keep a light cache when a prefetched dataset exceeds the memory budget.
-    async fn prepare(&self, epoch: u32, ahead: bool) -> Result<()> {
+    async fn prepare(&self, epoch: u32, ahead: bool, threads: usize) -> Result<()> {
         self.lifetime.ensure_open()?;
         let _building = self.building.lock().await;
         let cached = self.get(epoch);
@@ -1149,7 +1160,12 @@ impl Hashers {
         }
         let reuse_cache = cached.is_some();
         let (hasher, missing) = self
-            .build(epoch, build_dataset.then_some(SPARE_MEMORY_BYTES), cached)
+            .build(
+                epoch,
+                build_dataset.then_some(SPARE_MEMORY_BYTES),
+                cached,
+                threads,
+            )
             .await?;
         match missing {
             Some(missing) => {

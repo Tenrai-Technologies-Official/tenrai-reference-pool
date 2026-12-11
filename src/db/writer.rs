@@ -1,4 +1,4 @@
-use super::{BlockIds, BlockStatus, PayoutStatus, Reader, int, put_setting};
+use super::{BlockIds, BlockStatus, PayoutStatus, Reader, bundle::CommitBundle, int, put_setting};
 use crate::{CANDIDATE_WORKERS, chain::Hash384, config::Mode};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -232,6 +232,7 @@ impl Writer {
         connection: Connection,
         ids: BlockIds,
         checkpoint: std::sync::Arc<super::checkpoint::Owner>,
+        bundle: CommitBundle,
     ) -> Result<(Self, std::thread::JoinHandle<()>)> {
         let (sender, receiver) = mpsc::channel(QUEUE);
         let worker_checkpoint = std::sync::Arc::clone(&checkpoint);
@@ -243,7 +244,13 @@ impl Writer {
             .name("pool-db".into())
             .spawn(move || {
                 let _checkpoint = worker_checkpoint;
-                run(connection, receiver, &ids, &worker_timings, &worker_outbox);
+                let shared = Shared {
+                    ids: &ids,
+                    timings: &worker_timings,
+                    outbox: &worker_outbox,
+                    bundle: &bundle,
+                };
+                run(connection, receiver, &shared);
             })?;
         Ok((
             Self {
@@ -379,33 +386,95 @@ impl Writer {
     }
 }
 
-fn run(
-    mut connection: Connection,
-    mut receiver: mpsc::Receiver<Op>,
-    ids: &BlockIds,
-    timings: &commit_timing::CommitTimings,
-    outbox: &OutboxSignals,
-) {
+struct Shared<'a> {
+    ids: &'a BlockIds,
+    timings: &'a commit_timing::CommitTimings,
+    outbox: &'a OutboxSignals,
+    bundle: &'a CommitBundle,
+}
+
+fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, shared: &Shared<'_>) {
     let waker = Waker::from(Arc::new(WriterWake(thread::current())));
     let mut context = Context::from_waker(&waker);
     while let Some(first) = receiver.blocking_recv() {
         let started = Instant::now();
-        let mut urgent = first.urgent();
+        let window = Gathering::new(shared.bundle.window());
+        let batch = window.gather(&mut receiver, &mut context, first, started);
+        let stopping = batch.iter().any(|op| matches!(op, Op::Shutdown(_)));
+        if stopping {
+            receiver.close();
+        }
+        let gather = started.elapsed();
+        commit_with_gather(
+            &mut connection,
+            batch,
+            shared.ids,
+            gather,
+            shared.timings,
+            shared.outbox,
+        );
+        if stopping {
+            return;
+        }
+    }
+}
+
+/// An explicit commit window can hold urgent writes. Flush and shutdown still end it early.
+#[derive(Clone, Copy)]
+struct Gathering {
+    short: Duration,
+    holds_urgent: bool,
+}
+
+impl Gathering {
+    fn new(window: Option<Duration>) -> Self {
+        match window {
+            Some(short) => Self {
+                short,
+                holds_urgent: true,
+            },
+            None => Self {
+                short: SHORT_FLUSH_DELAY,
+                holds_urgent: false,
+            },
+        }
+    }
+
+    fn prompt(self, op: &Op) -> bool {
+        op.flush_soon() || (self.holds_urgent && op.urgent())
+    }
+
+    fn ends(self, op: &Op) -> bool {
+        if self.holds_urgent {
+            op.immediate()
+        } else {
+            op.urgent()
+        }
+    }
+
+    fn gather(
+        self,
+        receiver: &mut mpsc::Receiver<Op>,
+        context: &mut Context<'_>,
+        first: Op,
+        started: Instant,
+    ) -> Vec<Op> {
+        let mut ending = self.ends(&first);
         let mut deadline = started
-            + if first.flush_soon() {
-                SHORT_FLUSH_DELAY
+            + if self.prompt(&first) {
+                self.short
             } else {
                 FLUSH_DELAY
             };
         let mut batch = vec![first];
-        while batch.len() < MAX_BATCH && !urgent {
-            let Some(op) = receive_before(&mut receiver, &mut context, deadline) else {
+        while batch.len() < MAX_BATCH && !ending {
+            let Some(op) = receive_before(receiver, context, deadline) else {
                 break;
             };
-            if op.flush_soon() {
-                deadline = deadline.min(Instant::now() + SHORT_FLUSH_DELAY);
+            if self.prompt(&op) {
+                deadline = deadline.min(Instant::now() + self.short);
             }
-            urgent = op.urgent();
+            ending = self.ends(&op);
             batch.push(op);
         }
         while batch.len() < MAX_BATCH {
@@ -414,15 +483,7 @@ fn run(
                 Err(_) => break,
             }
         }
-        let stopping = batch.iter().any(|op| matches!(op, Op::Shutdown(_)));
-        if stopping {
-            receiver.close();
-        }
-        let gather = started.elapsed();
-        commit_with_gather(&mut connection, batch, ids, gather, timings, outbox);
-        if stopping {
-            return;
-        }
+        batch
     }
 }
 
@@ -920,6 +981,8 @@ mod retention;
 #[cfg(test)]
 mod accepted_tests;
 
+#[cfg(test)]
+mod gathering_tests;
 mod op;
 #[cfg(test)]
 mod replay_tests;

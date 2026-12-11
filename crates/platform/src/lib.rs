@@ -48,3 +48,13 @@ mod tests;
 
 mod exclusive_file_lock;
 pub use exclusive_file_lock::{ExclusiveFileLock, lock_exclusive_file};
+
+/// Lowers the calling Linux thread's CPU priority for background work.
+pub fn step_back_this_thread() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: An ID of zero selects the calling thread. Both calls take scalar values.
+    unsafe {
+        let now = libc::getpriority(libc::PRIO_PROCESS, 0).max(0);
+        libc::setpriority(libc::PRIO_PROCESS, 0, (now + 5).min(19));
+    }
+}

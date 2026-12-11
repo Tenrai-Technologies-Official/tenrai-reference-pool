@@ -200,7 +200,7 @@ where
                     self.cancel_replacement();
                 }
                 if !first && self.standby.has_prepared() {
-                    self.standby.discard();
+                    self.standby.discard(&mut self.jobs);
                 }
                 if switched_cut {
                     if first {
@@ -265,7 +265,7 @@ where
             return Ok(());
         }
         if !first && retargeted && self.standby.has_prepared() {
-            self.standby.discard();
+            self.standby.discard(&mut self.jobs);
         }
         let keep = prefetched && receipt.fresh && self.burst_is_current(&job);
         let Some(burst) = self.empty_burst.as_mut() else {

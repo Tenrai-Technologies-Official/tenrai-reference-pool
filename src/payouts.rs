@@ -6,7 +6,7 @@ use crate::{
     config::{PayoutSettings, format_trai},
     db::{Op, PayoutStatus, Reader, Writer, now_millis, read},
     node::TransactionStatus,
-    wallet::{RequestScope, Wallet, WalletError},
+    wallet::{RequestScope, Status, Wallet, WalletError},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -49,6 +49,8 @@ pub struct ReviewState {
     through: i64,
     compound_requested: bool,
     liquidity_goal: Option<LiquidityGoal>,
+    /// The transactions of the wave toward the goal that the wallet daemon still waits for.
+    goal_wave: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -59,6 +61,11 @@ struct LiquidityGoal {
 }
 
 const REVIEW_LOG_IDS: usize = 1024;
+/// Compounds one wave toward a payout may take; merging the smallest outputs leaves them free.
+const GOAL_WAVE: u64 = 64;
+/// Open compounds that still leave the wallet's 4,096 reserved inputs room for payouts: 384
+/// compounds of at most 8 inputs hold 3,072.
+const COMPOUNDS_BESIDE_PAYOUTS: u64 = 384;
 
 impl ReviewState {
     fn insert(&mut self, id: i64) -> bool {
@@ -853,7 +860,7 @@ impl Payouts {
         }
     }
 
-    /// Cap concurrent compound transactions at `--compound-open`.
+    /// Prioritize payout liquidity within the open compound limit.
     async fn compound(&self) {
         let status = match self.wallet.status().await {
             Ok(status) => status,
@@ -870,10 +877,18 @@ impl Payouts {
         // A payout waiting for recovery stays reserved but must not stop compounding.
         match self.reader.read(read::has_sendable_prepared_payouts).await {
             Ok(true) => {
-                if open == 0
+                // Prepared payouts take priority over background merges.
+                let tracks_wave = status.compound_smallest_first;
+                let free = if tracks_wave {
+                    open < self.compounds_open_limit()
+                        && !self.goal_wave_open().await.unwrap_or(true)
+                } else {
+                    open == 0
+                };
+                if free
                     && status.compound_for_payout
                     && status.compound_open_limit
-                    && let Err(error) = self.compound_for_payout().await
+                    && let Err(error) = self.compound_for_payout(tracks_wave).await
                 {
                     tracing::debug!("cannot plan payout liquidity: {error:#}");
                 }
@@ -885,6 +900,8 @@ impl Payouts {
                 return;
             }
         }
+        let crowded = outputs > self.settings.compound_above;
+        let smallest_first = crowded && status.compound_smallest_first;
         let (requested, goal) = self
             .unresolved
             .lock()
@@ -901,37 +918,48 @@ impl Payouts {
                 && status.chain_id == scope.chain_id
                 && status.account == Some(scope.account)
                 && status.request_archive_id.as_deref() == Some(scope.archive_id.as_str());
+            let tracks_wave = status.compound_smallest_first;
             let result = if same_scope {
-                if open > 0 {
+                if (open > 0 && !tracks_wave) || open >= self.compounds_open_limit() {
                     return;
                 }
-                self.compound_toward(goal).await
+                self.compound_toward(goal, tracks_wave).await
             } else {
                 Ok(false)
             };
             if matches!(result, Ok(true)) {
+                if smallest_first {
+                    self.merge_smallest(outputs, open, &status).await;
+                }
                 return;
             }
             if let Ok(mut review) = self.unresolved.lock() {
                 review.liquidity_goal = None;
+                review.goal_wave.clear();
             }
             if let Err(error) = result {
                 tracing::debug!("cannot prepare liquidity for the next payout: {error:#}");
                 return;
             }
         }
-        if (outputs <= self.settings.compound_above && !requested)
-            || open >= self.settings.compound_open
-        {
+        if (!crowded && !requested) || open >= self.settings.compound_open {
             return;
         }
-        let max_open = status
-            .compound_open_limit
-            .then_some(self.settings.compound_open);
+        if smallest_first && !requested {
+            self.merge_smallest(outputs, open, &status).await;
+            return;
+        }
+        let limit = if status.compound_smallest_first {
+            self.compounds_open_limit()
+        } else {
+            self.settings.compound_open
+        };
+        let max_open = status.compound_open_limit.then_some(limit);
         match self
             .wallet
-            .compound(&self.settings.fee, max_open, None)
+            .compound(&self.settings.fee, max_open, None, false)
             .await
+            .map(|compounded| compounded.sent)
         {
             Ok(sent) => {
                 if requested
@@ -953,18 +981,51 @@ impl Payouts {
         }
     }
 
-    async fn compound_toward(&self, goal: LiquidityGoal) -> Result<bool> {
+    /// Merges small outputs while reserving one wave for payouts.
+    async fn merge_smallest(&self, outputs: u64, open: u64, status: &Status) {
+        let limit = self.compounds_open_limit();
+        let limit = limit - GOAL_WAVE.min(limit / 2);
+        if !status.compound_open_limit || open >= limit {
+            return;
+        }
+        match self
+            .wallet
+            .compound(&self.settings.fee, Some(limit), None, true)
+            .await
+            .map(|compounded| compounded.sent)
+        {
+            Ok(sent) if sent > 0 => tracing::info!(
+                "merging the smallest of {outputs} wallet outputs in {sent} more transactions, {open} were open"
+            ),
+            Ok(_) => {}
+            Err(WalletError::Rpc { message, .. }) => {
+                tracing::debug!("the wallet daemon did not compound: {message}");
+            }
+            Err(error) => tracing::debug!("cannot compound: {error}"),
+        }
+    }
+
+    /// Prepares payout liquidity once this goal's pending wave settles.
+    async fn compound_toward(&self, goal: LiquidityGoal, tracks_wave: bool) -> Result<bool> {
+        if tracks_wave && self.goal_wave_open().await? {
+            return Ok(true);
+        }
         if self.wallet.largest_outputs(goal.inputs).await? >= goal.amount {
             return Ok(true);
         }
-        let count = self
+        let limit = if tracks_wave {
+            self.compounds_open_limit()
+        } else {
+            self.settings.compound_open
+        };
+        let compounded = self
             .wallet
-            .compound(
-                &self.settings.fee,
-                Some(self.settings.compound_open),
-                Some(goal.amount),
-            )
+            .compound(&self.settings.fee, Some(limit), Some(goal.amount), false)
             .await?;
+        if tracks_wave && let Ok(mut review) = self.unresolved.lock() {
+            review.goal_wave = compounded.transactions.into_iter().collect();
+        }
+        let count = compounded.sent;
         if count > 0 {
             tracing::info!(
                 "prepared {count} compounds toward {} TRAI of payout liquidity",
@@ -974,7 +1035,34 @@ impl Payouts {
         Ok(count > 0)
     }
 
-    async fn compound_for_payout(&self) -> Result<()> {
+    /// Whether the wallet daemon still waits for a transaction of the wave toward the goal.
+    async fn goal_wave_open(&self) -> Result<bool> {
+        let wave = self
+            .unresolved
+            .lock()
+            .map(|review| review.goal_wave.clone())
+            .unwrap_or_default();
+        if wave.is_empty() {
+            return Ok(false);
+        }
+        let pending = self.wallet.pending_transactions().await?;
+        let open = wave
+            .intersection(&pending)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let waiting = !open.is_empty();
+        if let Ok(mut review) = self.unresolved.lock() {
+            review.goal_wave = open;
+        }
+        Ok(waiting)
+    }
+
+    /// `--compound-open`, at most as many as leave the wallet's reserved inputs room for payouts.
+    fn compounds_open_limit(&self) -> u64 {
+        self.settings.compound_open.min(COMPOUNDS_BESIDE_PAYOUTS)
+    }
+
+    async fn compound_for_payout(&self, tracks_wave: bool) -> Result<()> {
         let requested = self
             .unresolved
             .lock()
@@ -1003,14 +1091,19 @@ impl Payouts {
         let goal = amount
             .checked_add(fee)
             .context("payout liquidity total overflows")?;
-        let count = self
+        let limit = if tracks_wave {
+            self.compounds_open_limit()
+        } else {
+            self.settings.compound_open
+        };
+        let compounded = self
             .wallet
-            .compound(
-                &self.settings.fee,
-                Some(self.settings.compound_open),
-                Some(goal),
-            )
+            .compound(&self.settings.fee, Some(limit), Some(goal), false)
             .await?;
+        if tracks_wave && let Ok(mut review) = self.unresolved.lock() {
+            review.goal_wave = compounded.transactions.into_iter().collect();
+        }
+        let count = compounded.sent;
         if count > 0 {
             tracing::info!(
                 "prepared {count} compounds toward {} TRAI of payout liquidity",

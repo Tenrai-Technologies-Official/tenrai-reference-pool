@@ -17,8 +17,11 @@ pub(super) fn block_candidates(
              AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id) LIMIT ?2",
             before,
         ),
+        // Blocks newer than the oldest receipt still have theirs, so the scan starts below it.
         BlockTrim::Count(keep) => (
-            "SELECT id,hash FROM blocks WHERE status >= 2
+            "SELECT id,hash FROM blocks INDEXED BY blocks_found
+             WHERE found_at < (SELECT COALESCE(MIN(time), 9223372036854775807) FROM accepted_work)
+             AND status >= 2
              AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id)
              AND id < (SELECT id FROM blocks WHERE status >= 2 ORDER BY id DESC LIMIT 1 OFFSET ?1)
              LIMIT ?2",

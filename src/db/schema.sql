@@ -179,7 +179,7 @@ CREATE TABLE IF NOT EXISTS found_payload (
   retry_height INTEGER NOT NULL DEFAULT 0 CHECK(typeof(retry_height)='integer' AND retry_height>=0),
   retry_at INTEGER NOT NULL DEFAULT 0 CHECK(typeof(retry_at)='integer' AND retry_at>=0),
   header BLOB NOT NULL CHECK(typeof(header)='blob' AND length(header)=312),
-  body_hex TEXT NOT NULL CHECK(typeof(body_hex)='text' AND length(body_hex)<=94208 AND length(body_hex)%2=0)
+  body BLOB NOT NULL CHECK(typeof(body)='blob' AND length(body)<=47104)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS blocks_canonical_hash ON blocks(hash);
 
@@ -191,7 +191,6 @@ CREATE INDEX IF NOT EXISTS share_sources_seen ON share_sources(last_seen);
 
 CREATE UNIQUE INDEX IF NOT EXISTS accepted_work_replay ON accepted_work(job_id,nonce);
 CREATE INDEX IF NOT EXISTS blocks_open_id ON blocks(id) WHERE status < 2;
-CREATE INDEX IF NOT EXISTS found_payload_due ON found_payload(block_id);
 
 CREATE INDEX IF NOT EXISTS accepted_work_block ON accepted_work(block_id) WHERE block_id IS NOT NULL;
 

@@ -25,6 +25,18 @@ async fn main() -> ExitCode {
         eprintln!("cannot start logging: {error}");
         return ExitCode::FAILURE;
     }
+    if cli.downgrade_database {
+        return match tenrai_pool::db::downgrade_to_hex(&cli.db) {
+            Ok(()) => {
+                tracing::info!("{} restored to the previous schema", cli.db.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                tracing::error!("{error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = match Config::from_cli(&cli) {
         Ok(config) => tenrai_pool::run(config).await,
         Err(error) => Err(error),

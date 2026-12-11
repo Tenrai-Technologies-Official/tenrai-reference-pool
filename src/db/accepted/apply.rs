@@ -122,13 +122,11 @@ pub(in crate::db) fn apply(
     let found = request
         .found
         .map(|found| -> Result<CommittedBlock> {
-            ensure!(
-                found.body_hex.len() <= MAX_BODY_HEX
-                    && found.body_hex.len().is_multiple_of(2)
-                    && hex::decode(&found.body_hex).is_ok()
-                    && found.window_end >= found.height,
-                "invalid bounded found-block intent"
-            );
+            let body = (found.body_hex.len() <= MAX_BODY_HEX)
+                .then(|| hex::decode(&found.body_hex).ok())
+                .flatten()
+                .filter(|_| found.window_end >= found.height)
+                .ok_or_else(|| anyhow!("invalid bounded found-block intent"))?;
             ensure!(
                 found.header == request.header && found.window_end == request.window_end,
                 "found-block intent differs from accepted proof"
@@ -175,8 +173,8 @@ pub(in crate::db) fn apply(
             )?;
             let block_id = transaction.last_insert_rowid();
             transaction.execute(
-                "INSERT INTO found_payload(block_id,header,body_hex) VALUES(?1,?2,?3)",
-                params![block_id, found.header.as_slice(), found.body_hex],
+                "INSERT INTO found_payload(block_id,header,body) VALUES(?1,?2,?3)",
+                params![block_id, found.header.as_slice(), body],
             )?;
             Ok(CommittedBlock {
                 id: block_id,

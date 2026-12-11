@@ -189,6 +189,23 @@ pub fn start(hub: Arc<Hub>, node: NodeClient, workers: usize) -> Vec<tokio::task
         .collect()
 }
 
+/// Logs the time from the share to the first node response.
+fn trace_relay<E>(found_at: u64, outcome: &Result<Submission, E>) {
+    let answer = match outcome {
+        Ok(Submission::Accepted) => "accepted",
+        Ok(Submission::Known) => "known",
+        Ok(Submission::Stale(_)) => "stale",
+        Ok(Submission::Rejected(_)) => "rejected",
+        Err(_) => "unavailable",
+    };
+    tracing::debug!(
+        target: "tenrai_pool::job_timing",
+        relay_ms = now_millis().saturating_sub(found_at),
+        answer,
+        "found block relayed"
+    );
+}
+
 /// One partition of the found-work outbox.
 struct Outbox {
     reader: Reader,
@@ -234,7 +251,7 @@ impl Outbox {
                 }
             };
             let fresh = !page.is_empty();
-            if self.submit_page(page, &mut attempts).await {
+            if self.submit_fresh(page, &mut attempts).await {
                 tokio::time::sleep(OUTBOX_IDLE).await;
                 continue;
             }
@@ -285,11 +302,29 @@ impl Outbox {
         }
     }
 
-    /// The next page goes out while the outcome of this one is still being written.
+    /// Sends fresh blocks and records their relay time.
+    async fn submit_fresh(
+        &self,
+        page: impl IntoIterator<Item = read::Payload>,
+        attempts: &mut Attempts,
+    ) -> bool {
+        self.send_page(page, attempts, true).await
+    }
+
     async fn submit_page(
         &self,
         page: impl IntoIterator<Item = read::Payload>,
         attempts: &mut Attempts,
+    ) -> bool {
+        self.send_page(page, attempts, false).await
+    }
+
+    /// The next page goes out while the outcome of this one is still being written.
+    async fn send_page(
+        &self,
+        page: impl IntoIterator<Item = read::Payload>,
+        attempts: &mut Attempts,
+        first: bool,
     ) -> bool {
         let mut tried = Vec::new();
         let mut unavailable = false;
@@ -298,7 +333,11 @@ impl Outbox {
             if self.registration_height() > block.window_end || attempts.holds(block.id) {
                 continue;
             }
-            let acknowledged = match self.node.submit(&payload.header, &payload.body_hex).await {
+            let outcome = self.node.submit(&payload.header, &payload.body_hex).await;
+            if first {
+                trace_relay(block.found_at, &outcome);
+            }
+            let acknowledged = match outcome {
                 Ok(Submission::Accepted) => {
                     self.tally.accepted(block.height);
                     true

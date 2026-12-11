@@ -218,9 +218,9 @@ fn current_first_attempts_and_old_replays_get_bounded_disjoint_turns() {
                             network_difficulty,round_work,fee_bps)
          SELECT id,printf('%096x',id),0,0,1,1,
                 CASE WHEN id=1 OR id BETWEEN 490 AND 529 THEN 99 ELSE 80 END,200,0,1,1,0 FROM seq;
-         INSERT INTO found_payload(block_id,retry_at,header,body_hex)
+         INSERT INTO found_payload(block_id,retry_at,header,body)
          SELECT id,CASE WHEN id=1 OR id>=490 THEN 0 WHEN id=400 THEN 5000 ELSE 7000 END,
-                zeroblob(312),'00' FROM blocks;",
+                zeroblob(312),X'00' FROM blocks;",
     )
     .unwrap();
     for (slot, latest) in [(0, 528), (1, 529)] {
@@ -259,10 +259,10 @@ fn recent_retries_skip_sparse_history_without_taking_other_slots_or_unready_work
          INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,found_at,
                             network_difficulty,round_work,fee_bps,progress)
          SELECT id,printf('%096x',id),0,status,1,1,height,window_end,0,1,1,0,progress FROM variations;
-         INSERT INTO found_payload(block_id,retry_at,header,body_hex)
+         INSERT INTO found_payload(block_id,retry_at,header,body)
          SELECT id,CASE id WHEN 128341 THEN 12000 WHEN 128342 THEN 5000 WHEN 128344 THEN 4000
                  WHEN 128346 THEN 4500 WHEN 128348 THEN 0 WHEN 128354 THEN 6500 ELSE 5000 END,
-                zeroblob(312),'00' FROM blocks;",
+                zeroblob(312),X'00' FROM blocks;",
     )
     .unwrap();
     let ids = |page: Vec<read::Payload>| {

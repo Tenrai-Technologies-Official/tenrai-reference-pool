@@ -88,7 +88,7 @@ pub struct Payload {
 #[cfg(test)]
 pub fn payloads(connection: &Connection, after: i64) -> rusqlite::Result<Vec<Payload>> {
     let mut query = connection.prepare_cached(
-        "SELECT p.block_id,p.header,p.body_hex FROM found_payload p JOIN blocks b ON b.id=p.block_id
+        "SELECT p.block_id,p.header,p.body FROM found_payload p JOIN blocks b ON b.id=p.block_id
          WHERE b.status<2 AND p.block_id>?1 ORDER BY p.block_id LIMIT ?2",
     )?;
     query
@@ -110,7 +110,7 @@ pub fn fresh_payloads(
     let height = i64::try_from(height).map_err(|_| invalid("invalid registration height"))?;
     let anchor = (height - 1).max(0);
     let mut query = connection.prepare_cached(
-        "SELECT p.block_id,p.header,p.body_hex
+        "SELECT p.block_id,p.header,p.body
          FROM found_payload p INDEXED BY found_payload_retry CROSS JOIN blocks b ON b.id=p.block_id
          WHERE p.retry_at=0 AND p.block_id > (SELECT MAX(block_id) FROM found_payload)-?1
            AND p.block_id % ?2 = ?3 AND b.status<2 AND b.progress=0 AND b.window_end>=?4
@@ -156,7 +156,7 @@ pub fn recent_retries(
              AND p.block_id NOT IN (SELECT value FROM json_each(?8))
            ORDER BY p.retry_at,p.block_id LIMIT ?7
          )
-         SELECT p.block_id,p.header,p.body_hex FROM due
+         SELECT p.block_id,p.header,p.body FROM due
          CROSS JOIN found_payload p ON p.block_id=due.block_id
          ORDER BY due.retry_at,due.block_id",
     )?;
@@ -229,7 +229,7 @@ pub fn replay_payload(
         cursor.after = row.get(0)?;
         if row.get::<_, bool>(1)? {
             let selected = connection.query_row(
-                "SELECT block_id,header,body_hex FROM found_payload WHERE block_id=?1",
+                "SELECT block_id,header,body FROM found_payload WHERE block_id=?1",
                 [cursor.after],
                 |row| payload(connection, row),
             )?;
@@ -252,8 +252,8 @@ fn partition(slot: usize, slots: usize) -> rusqlite::Result<(i64, i64)> {
 fn payload(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Payload> {
     let id: i64 = row.get(0)?;
     let header: Vec<u8> = row.get(1)?;
-    let body_hex: String = row.get(2)?;
-    if body_hex.len() > super::MAX_BODY_HEX {
+    let body: Vec<u8> = row.get(2)?;
+    if body.len() * 2 > super::MAX_BODY_HEX {
         return Err(invalid("oversized durable work body"));
     }
     Ok(Payload {
@@ -261,7 +261,7 @@ fn payload(connection: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result
         header: header
             .try_into()
             .map_err(|_| invalid("malformed durable work header"))?,
-        body_hex,
+        body_hex: hex::encode(body),
     })
 }
 
