@@ -52,12 +52,13 @@ impl Standby {
         !self.ready.is_empty()
     }
 
-    pub(super) fn discard(&mut self, jobs: &mut JobBook) {
+    /// Preserve the winner's priority while transactions are waiting.
+    pub(super) fn discard(&mut self, jobs: &mut JobBook, backlog: bool) {
         self.pending = None;
         for prepared in self.ready.drain(..) {
             jobs.note_removal(prepared.job.id, "standby_discarded");
         }
-        self.transaction_candidate = false;
+        self.transaction_candidate &= backlog;
     }
 
     fn take_delivered(&mut self) -> Option<Arc<Work>> {
@@ -119,9 +120,10 @@ where
         if tail.template.registration_height != self.hub.registration_height() {
             return;
         }
-        // Two empty successors stay ready below a probe; a smaller window keeps what room it has.
+        // Prioritize transaction work during a backlog. Otherwise buffer up to two empty jobs.
         let probe_transactions = self.standby.transaction_candidate
-            && self.standby.ready.len() >= self.standby.window.saturating_sub(1).min(2)
+            && (self.hub.work.backlog()
+                || self.standby.ready.len() >= self.standby.window.saturating_sub(1).min(2))
             && self
                 .work
                 .as_ref()

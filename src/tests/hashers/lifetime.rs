@@ -252,7 +252,10 @@ async fn closing_a_source_drains_its_task_and_all_clones_refuse_new_work() {
         CHAIN,
         Arc::clone(&hashers),
         heights,
-        50,
+        crate::work::SourcePace {
+            block_rate: 50,
+            probe_timeout: crate::work::LEASE_PROBE_TIMEOUT,
+        },
         stats,
     );
     let cloned = source.clone();

@@ -44,7 +44,7 @@ const MAX_TRANSACTIONS: usize = 64;
 const MAX_ACTIVE_LEASES_BEFORE_STANDBY: u8 = 3;
 /// Template requests in flight at once; more than one only while miners wait for leased work.
 const MAX_ORDINARY_FETCHES: usize = 3;
-const LEASE_PROBE_TIMEOUT: Duration = Duration::from_millis(60);
+pub(crate) const LEASE_PROBE_TIMEOUT: Duration = Duration::from_millis(60);
 const LEASE_PROBE_SPACING: Duration = Duration::from_millis(125);
 const MAX_OPTIONAL_LEASES: usize = 32;
 
@@ -122,7 +122,7 @@ struct OptionalLeases {
 }
 
 impl OptionalLeases {
-    fn start(&mut self, now: Instant) -> bool {
+    fn start(&mut self, now: Instant, timeout: Duration) -> bool {
         while self.ends.front().is_some_and(|end| *end <= now) {
             self.ends.pop_front();
         }
@@ -131,10 +131,18 @@ impl OptionalLeases {
             return false;
         }
         self.next_start = Some(now + LEASE_PROBE_SPACING);
-        self.ends
-            .push_back(now + LEASE_PROBE_TIMEOUT + TEMPLATE_LEASE);
+        self.ends.push_back(now + timeout + TEMPLATE_LEASE);
         true
     }
+}
+
+/// How a work source paces its template requests.
+#[derive(Clone, Copy, Debug)]
+pub struct SourcePace {
+    /// Budget eight template requests per block slot.
+    pub block_rate: u32,
+    /// Standby probe timeout before falling back to empty work.
+    pub probe_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -142,6 +150,7 @@ pub struct WorkSource {
     requests: mpsc::Sender<Request>,
     filler: Filler,
     control: Arc<SourceControl>,
+    backlog: Backlog,
 }
 
 type Filler = watch::Sender<Option<Arc<Work>>>;
@@ -164,11 +173,12 @@ impl WorkSource {
         chain_id: Hash384,
         hashers: Arc<Hashers>,
         heights: watch::Sender<u64>,
-        block_rate: u32,
+        pace: SourcePace,
         stats: Arc<Stats>,
     ) -> Self {
         let (requests, receiver) = mpsc::channel(REQUEST_QUEUE);
         let (filler, _) = watch::channel(None);
+        let backlog = Backlog::default();
         let source = Source {
             node,
             payout,
@@ -186,17 +196,25 @@ impl WorkSource {
             filler: filler.clone(),
             filler_due: true,
             optional_leases: OptionalLeases::default(),
+            probe_timeout: pace.probe_timeout,
             active_leases_since_empty: 0,
+            backlog: backlog.clone(),
         };
-        let control = SourceControl::start(source, receiver, block_rate);
+        let control = SourceControl::start(source, receiver, pace.block_rate);
         Self {
             requests,
             filler,
             control,
+            backlog,
         }
     }
 
-    /// Shared empty template after the leased body is consumed.
+    /// Whether transactions wait at the node, see [`Backlog`].
+    pub(crate) fn backlog(&self) -> bool {
+        self.backlog.waiting()
+    }
+
+    /// Shared empty template for sessions whose leased body is used up.
     pub fn filler(&self) -> Option<Arc<Work>> {
         if self.control.closed() {
             return None;
@@ -250,7 +268,9 @@ impl WorkSource {
                 epoch: current.template.epoch,
                 target: current.template.target,
                 with_transactions,
-                prefer_transactions: with_transactions && current.template.transactions > 0,
+                // One empty job must not starve a winner's successors of transactions.
+                prefer_transactions: with_transactions
+                    && (current.template.transactions > 0 || self.backlog()),
             }),
         )
     }
@@ -277,6 +297,30 @@ impl WorkSource {
     }
 }
 
+/// Remember a nonempty reply for one lease or until the node reports an empty mempool.
+#[derive(Clone, Default)]
+struct Backlog(Arc<Mutex<Option<Instant>>>);
+
+impl Backlog {
+    fn last(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn waiting(&self) -> bool {
+        self.last().is_some_and(|at| at.elapsed() < TEMPLATE_LEASE)
+    }
+
+    fn noted_transactions(&self) {
+        *self.last() = Some(Instant::now());
+    }
+
+    fn noted_empty_mempool(&self) {
+        *self.last() = None;
+    }
+}
+
 struct SharedEmpty {
     work: Arc<Work>,
     height: u64,
@@ -300,7 +344,10 @@ struct Source {
     filler: Filler,
     filler_due: bool,
     optional_leases: OptionalLeases,
+    /// How long an optional leased standby template may take.
+    probe_timeout: Duration,
     active_leases_since_empty: u8,
+    backlog: Backlog,
 }
 
 impl Source {
@@ -519,6 +566,9 @@ impl Source {
                     network.difficulty = work.template.network_difficulty();
                     network.work_at = Some(crate::db::now_millis());
                 });
+                if request_transactions {
+                    self.note_answer(&work);
+                }
                 if work.template.transactions == 0 {
                     self.active_leases_since_empty = 0;
                     for _ in 0..self.pending.len() {
@@ -537,10 +587,12 @@ impl Source {
                         }
                     }
                     self.keep_filler(&work);
+                    // Don't cache an empty reply as transaction work during a backlog.
+                    let requested_transactions = request_transactions && !self.backlog.waiting();
                     self.shared = Some(SharedEmpty {
                         work,
                         height,
-                        requested_transactions: request_transactions,
+                        requested_transactions,
                     });
                 } else if let Some(index) = self.pending.iter().position(|request| {
                     !request.reply.is_closed()
@@ -609,7 +661,8 @@ impl Source {
             })?;
         let hasher = self.hashers.get(standby.epoch)?;
         let started = Instant::now();
-        if !self.optional_leases.start(started) {
+        let timeout = self.probe_timeout;
+        if !self.optional_leases.start(started, timeout) {
             return None;
         }
         let request = self.pending.remove(index)?;
@@ -617,11 +670,11 @@ impl Source {
         let (address, lock) = self.payout.clone();
         let chain = self.chain_id;
         Some(Box::pin(async move {
-            let deadline = tokio::time::Instant::from_std(started + LEASE_PROBE_TIMEOUT);
+            let deadline = tokio::time::Instant::from_std(started + timeout);
             let answer =
                 tokio::time::timeout_at(deadline, node.template(&address, MAX_TRANSACTIONS)).await;
             let work = match answer {
-                Ok(Ok(response)) if started.elapsed() < LEASE_PROBE_TIMEOUT => {
+                Ok(Ok(response)) if started.elapsed() < timeout => {
                     Template::parse(response, chain, &lock)
                         .ok()
                         .filter(|template| {
@@ -645,6 +698,9 @@ impl Source {
     }
 
     fn finish_probe(&mut self, mut request: Request, work: Option<Arc<Work>>) {
+        if let Some(work) = &work {
+            self.note_answer(work);
+        }
         if request.reply.is_closed() {
             return;
         }
@@ -659,6 +715,15 @@ impl Source {
                 standby.with_transactions = false;
             }
             self.take(request);
+        }
+    }
+
+    /// Update the backlog only from requests that asked for transactions.
+    fn note_answer(&self, work: &Work) {
+        if work.template.transactions > 0 {
+            self.backlog.noted_transactions();
+        } else if work.template.mempool_empty {
+            self.backlog.noted_empty_mempool();
         }
     }
 

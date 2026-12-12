@@ -571,7 +571,8 @@ where
         if self.current_job.is_some_and(|id| !self.jobs.contains(id)) {
             self.current_job = None;
             self.work = None;
-            self.standby.discard(&mut self.jobs);
+            self.standby
+                .discard(&mut self.jobs, self.hub.work.backlog());
         }
         if self.vardiff.retarget(Instant::now()) {
             self.reissue().await?;
@@ -585,7 +586,8 @@ where
         if self.miner.is_none() {
             return Ok(());
         }
-        self.standby.discard(&mut self.jobs);
+        self.standby
+            .discard(&mut self.jobs, self.hub.work.backlog());
         self.standby.track(work);
         let template = &work.template;
         self.vardiff.set_ceiling(template.network_difficulty());
@@ -673,7 +675,8 @@ where
             .as_ref()
             .is_some_and(|work| work.template.id == template);
         if current {
-            self.standby.discard(&mut self.jobs);
+            self.standby
+                .discard(&mut self.jobs, self.hub.work.backlog());
             self.work = None;
             self.current_job = None;
             self.request_work();

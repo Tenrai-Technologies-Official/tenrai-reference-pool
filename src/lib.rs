@@ -53,7 +53,7 @@ use crate::{
     stats::{BlockCounts, Stats},
     stratum::{admission::Admission, protocol::Protocol},
     wallet::{CheckError, Wallet, WalletError},
-    work::{Hashers, WorkSource},
+    work::{Hashers, SourcePace, WorkSource},
 };
 use anyhow::{Context, Result, bail};
 use rand_core::{OsRng, RngCore};
@@ -324,7 +324,10 @@ async fn serve_open(
         chain_id,
         Arc::clone(&hashers),
         heights.clone(),
-        rates.work_blocks_per_second,
+        SourcePace {
+            block_rate: rates.work_blocks_per_second,
+            probe_timeout: config.lease_probe_timeout(),
+        },
         Arc::clone(&stats),
     );
     let (stopping, shutdown) = watch::channel(false);

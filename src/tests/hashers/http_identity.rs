@@ -58,7 +58,9 @@ fn source(node: NodeClient, hashers: Arc<Hashers>, height: u64) -> Source {
         filler: watch::channel(None).0,
         filler_due: true,
         optional_leases: OptionalLeases::default(),
+        probe_timeout: LEASE_PROBE_TIMEOUT,
         active_leases_since_empty: 0,
+        backlog: Backlog::default(),
     }
 }
 
@@ -596,6 +598,83 @@ async fn a_pending_empty_refill_allows_active_work_and_discards_an_old_height() 
     assert_eq!(new_filler, 6);
     assert!(!another_refill);
     eprintln!("active work with refill held: {} ms", elapsed.as_millis());
+}
+
+#[test]
+fn transactions_wait_until_an_empty_mempool_or_a_lease_without_them() {
+    let backlog = Backlog::default();
+    assert!(!backlog.waiting());
+    backlog.noted_transactions();
+    assert!(backlog.waiting());
+    backlog.noted_empty_mempool();
+    assert!(!backlog.waiting());
+    backlog.noted_transactions();
+    *backlog.last() = Instant::now().checked_sub(TEMPLATE_LEASE);
+    assert!(
+        !backlog.waiting(),
+        "a lease without transactions ends the wait"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_answer_while_transactions_wait_does_not_stand_for_later_requests() {
+    // Replies contain transactions, then no transactions, then an empty mempool flag.
+    let height = 5;
+    let mode = Arc::new(AtomicU32::new(0));
+    let answers = Arc::clone(&mode);
+    let router = Router::new().route(
+        "/v1/mining/templates",
+        post(move |Json(request): Json<Value>| {
+            let answers = Arc::clone(&answers);
+            async move {
+                let leased = request["max_transactions"].as_u64().unwrap() > 0;
+                let mut answer = document(tenq::SPEC_REVISION, height + 1);
+                match answers.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 if leased => {
+                        answer = transaction_document(height + 1);
+                        answer["job_id"] = json!(Hash384([17; 48]).to_hex());
+                    }
+                    2 if leased => answer["mempool_empty"] = json!(true),
+                    _ => {}
+                }
+                Json(answer)
+            }
+        }),
+    );
+    let (node, server) = test_server(router).await;
+    let hashers = hashers(TenQMode::Light, || None);
+    hashers.ensure(0).await.unwrap();
+    let mut source = source(node, Arc::clone(&hashers), height);
+    let leased = || FetchSelection {
+        request_transactions: true,
+        reserve_for_standby: false,
+        standby: true,
+    };
+
+    let work = source.fetch(MAX_TRANSACTIONS).await.unwrap();
+    source.finish_fetch(leased(), Ok(work));
+    assert!(source.backlog.waiting());
+
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let work = source.fetch(MAX_TRANSACTIONS).await.unwrap();
+    assert_eq!(work.template.transactions, 0);
+    source.finish_fetch(leased(), Ok(work));
+    assert!(source.backlog.waiting());
+    assert!(
+        !source.shared.as_ref().unwrap().requested_transactions,
+        "with transactions waiting, later requests for them lease again"
+    );
+
+    mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let work = source.fetch(MAX_TRANSACTIONS).await.unwrap();
+    source.finish_fetch(leased(), Ok(work));
+    assert!(!source.backlog.waiting());
+    assert!(
+        source.shared.as_ref().unwrap().requested_transactions,
+        "an empty mempool answers later requests for transactions as before"
+    );
+    hashers.close().await.unwrap();
+    server.abort();
 }
 
 #[path = "fetches.rs"]

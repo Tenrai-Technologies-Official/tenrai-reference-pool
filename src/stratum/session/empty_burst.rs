@@ -200,7 +200,8 @@ where
                     self.cancel_replacement();
                 }
                 if !first && self.standby.has_prepared() {
-                    self.standby.discard(&mut self.jobs);
+                    self.standby
+                        .discard(&mut self.jobs, self.hub.work.backlog());
                 }
                 if switched_cut {
                     if first {
@@ -265,21 +266,29 @@ where
             return Ok(());
         }
         if !first && retargeted && self.standby.has_prepared() {
-            self.standby.discard(&mut self.jobs);
+            self.standby
+                .discard(&mut self.jobs, self.hub.work.backlog());
         }
         let keep = prefetched && receipt.fresh && self.burst_is_current(&job);
+        let window = self.second_block_window();
         let Some(burst) = self.empty_burst.as_mut() else {
             return Ok(());
         };
         burst.first_committed = true;
         if keep {
-            burst.deadline = burst
-                .deadline
-                .min(TokioInstant::now() + SECOND_BLOCK_WINDOW);
+            burst.deadline = burst.deadline.min(TokioInstant::now() + window);
             Ok(())
         } else {
             self.finish_empty_burst().await
         }
+    }
+
+    fn second_block_window(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(window) = self.hub.config.second_block_window {
+            return window;
+        }
+        SECOND_BLOCK_WINDOW
     }
 
     fn burst_is_current(&self, job: &Job) -> bool {

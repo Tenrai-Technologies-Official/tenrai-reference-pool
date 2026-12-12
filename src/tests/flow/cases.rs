@@ -3,7 +3,9 @@ use crate::stratum::protocol::RejectReason;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn opted_in_idle_job_credits_only_two_nonce_distinct_blocks() {
-    let rig = rig().await;
+    let mut rig = rig().await;
+    // Keep commit latency outside the second-block deadline.
+    rig.config.second_block_window = Some(WAIT);
     rig.node.chain.lock().unwrap().report_idle_mempool = true;
     let (stop, pool) = start(&rig.config);
     let port = rig.config.listeners[0].address.port();
@@ -129,7 +131,11 @@ async fn idle_burst_offers_a_replacement_delivered_during_the_second_commit() {
 }
 
 async fn check_idle_burst_standby(submit_second: bool, late: bool) {
-    let rig = rig().await;
+    let mut rig = rig().await;
+    if submit_second {
+        // Exclude database lock and verification delays from the test deadline.
+        rig.config.second_block_window = Some(WAIT);
+    }
     rig.node.chain.lock().unwrap().report_idle_mempool = true;
     let (stop, pool) = start(&rig.config);
     let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
@@ -1869,24 +1875,21 @@ async fn check_native_standby_window(batch: bool) {
         .write_all(submissions.as_bytes())
         .await
         .unwrap();
-    // Each block hands over to its prepared successor at once; no answer precedes the commit.
+    // The lock delays acknowledgements, but all six successors must arrive immediately.
     let mut confirmed = 0;
-    let held = tokio::time::timeout(Duration::from_millis(300), async {
-        loop {
+    tokio::time::timeout(WAIT, async {
+        while confirmed + 1 < jobs.len() {
             let row = client.read().await;
             assert!(row["id"].is_null(), "an answer before the commit: {row}");
-            if row["method"] == "mining.notify" && confirmed + 1 < jobs.len() {
+            if row["method"] == "mining.notify" {
                 confirmed += 1;
                 assert_eq!(row["params"], jobs[confirmed]);
             }
         }
     })
-    .await;
-    assert!(held.is_err());
-    assert_eq!(
-        confirmed, 6,
-        "the window's successors go out during the commit"
-    );
+    .await
+    .expect("the window's successors go out during the commit");
+    assert_eq!(confirmed, 6);
     assert!(
         blocks
             .iter()

@@ -374,6 +374,7 @@ async fn a_slow_optional_template_keeps_normal_jobs_and_the_empty_window_availab
     submit(&mut client, &jobs, 6911).await;
     confirm(&mut client, &mut jobs, 6911).await;
     fill_window(&mut client, &mut jobs, 7).await;
+    rig.node.templates_answered().await;
     let (started, waiting) = oneshot::channel();
     let (release, paused) = oneshot::channel();
     {
@@ -405,9 +406,12 @@ async fn a_slow_optional_template_keeps_normal_jobs_and_the_empty_window_availab
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expired_or_old_cut_tail_cannot_replace_its_confirmed_parent() {
     for expires in [true, false] {
-        let rig = rig().await;
+        let mut rig = rig().await;
+        // Give the leased tail time to arrive.
+        rig.config.lease_probe_timeout = Some(WAIT);
         let (stop, pool) = start(&rig.config);
         let (mut client, mut jobs) = prepare(&rig).await;
+        rig.node.templates_answered().await;
         rig.node.chain.lock().unwrap().leased = true;
         for id in [6921, 6922] {
             submit(&mut client, &jobs, id).await;

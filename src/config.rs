@@ -170,6 +170,12 @@ pub struct Config {
     pub commit_bundle: Duration,
     /// A file whose window replaces `commit_bundle` while it exists.
     pub commit_bundle_file: Option<PathBuf>,
+    /// Override the second-block deadline in burst tests.
+    #[cfg(test)]
+    pub second_block_window: Option<Duration>,
+    /// Override the standby probe timeout in tests.
+    #[cfg(test)]
+    pub lease_probe_timeout: Option<Duration>,
     pub tenq_datasets: Option<PathBuf>,
     /// How long a credited block keeps its PPLNS split; zero drops it at the next prune.
     pub keep_block_splits: Duration,
@@ -188,6 +194,15 @@ pub struct Config {
 impl Config {
     pub fn from_cli(cli: &Cli) -> Result<Self> {
         Self::build(cli, crate::home::wallet_token_file(cli.network))
+    }
+
+    /// Time to wait for a leased standby job before using empty work.
+    pub fn lease_probe_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.lease_probe_timeout {
+            return timeout;
+        }
+        crate::work::LEASE_PROBE_TIMEOUT
     }
 
     /// `usual_token` is the token file of a wallet daemon running with default options.
@@ -295,6 +310,10 @@ impl Config {
             db: cli.db.clone(),
             commit_bundle: Duration::from_millis(cli.commit_bundle_ms),
             commit_bundle_file: cli.commit_bundle_file.clone(),
+            #[cfg(test)]
+            second_block_window: None,
+            #[cfg(test)]
+            lease_probe_timeout: None,
             tenq_datasets: cli.tenq_datasets.clone(),
             keep_block_splits: days(cli.keep_block_splits),
             keep_blocks: (cli.keep_blocks > 0).then(|| days(cli.keep_blocks)),

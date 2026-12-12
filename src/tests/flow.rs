@@ -68,6 +68,8 @@ struct Chain {
     empty_templates_before_pause: usize,
     next_transaction_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     transaction_templates: u64,
+    /// Templates answered so far; `templates` counts those asked for.
+    answered: u64,
     next_sync: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     submit_busy: bool,
 }
@@ -98,6 +100,15 @@ struct Daemon {
 type FakeDaemon = Arc<Mutex<Daemon>>;
 
 impl FakeNode {
+    /// Drain outstanding requests before changing the template response.
+    async fn templates_answered(&self) {
+        until("every template answered", async || {
+            let chain = self.chain.lock().unwrap();
+            (chain.answered == chain.templates).then_some(())
+        })
+        .await;
+    }
+
     fn new(height: u64) -> Self {
         Self {
             chain: Arc::new(Mutex::new(Chain {
@@ -305,6 +316,7 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
     if idle {
         response["mempool_empty"] = json!(true);
     }
+    node.chain.lock().unwrap().answered += 1;
     Json(response)
 }
 
