@@ -7,6 +7,10 @@ pub type WorkerId = u64;
 pub(super) const MAX_WORKER_ID: WorkerId = (1_u64 << 53) - 1;
 const MAX_ALIASES: u64 = 262_144;
 const MAX_MINER_ALIASES: u64 = 1_024;
+const RETIRE_UNREFERENCED: &str = "DELETE FROM workers WHERE id=?1 AND last_seen<?2
+     AND last_seen<COALESCE((SELECT MIN(time) FROM shares),9223372036854775807)
+     AND last_seen<COALESCE((SELECT MIN(time) FROM accepted_work),9223372036854775807)
+     AND NOT EXISTS(SELECT 1 FROM blocks WHERE worker_id=?1)";
 
 #[derive(Clone, Copy)]
 struct Catalogue {
@@ -134,12 +138,8 @@ pub(super) fn retire(transaction: &Transaction<'_>, before: u64) -> Result<bool>
             |row| row.get::<_, WorkerId>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut remove = transaction.prepare_cached(
-        "DELETE FROM workers WHERE id=?1 AND last_seen<?2
-         AND NOT EXISTS(SELECT 1 FROM shares WHERE worker_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM accepted_work WHERE worker_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM blocks WHERE worker_id=?1)",
-    )?;
+    // Each share and receipt advances the worker timestamp in the same transaction.
+    let mut remove = transaction.prepare_cached(RETIRE_UNREFERENCED)?;
     let mut removed = 0_u64;
     for id in &rows {
         removed += u64::try_from(remove.execute(params![id, i64::try_from(before)?])?)?;

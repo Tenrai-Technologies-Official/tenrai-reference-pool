@@ -247,7 +247,10 @@ fn a_restart_lets_a_writer_that_never_pauses_start_its_wal_over() {
         let (busy, frames, copied) = pass(&checkpoint, size(), u64::MAX).unwrap();
         assert!(!busy && frames > 0 && frames == copied);
         writer.execute_batch("COMMIT").unwrap();
-        assert!(size() > grown, "copying alone never lets this writer start over");
+        assert!(
+            size() > grown,
+            "copying alone never lets this writer start over"
+        );
         grown = size();
     }
     // A reader on an older snapshot keeps frames uncopied; no restart holds the writer for it.
@@ -289,4 +292,71 @@ fn a_restart_lets_a_writer_that_never_pauses_start_its_wal_over() {
     assert_eq!(rows, 9);
     drop((reader, checkpoint, writer));
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn passes_copy_what_the_writer_added_before_a_restart_holds_it_back() {
+    let run = |statuses: &[(bool, i64, i64)], restarting: bool| {
+        let mut calls = 0;
+        let status = catch_up(
+            || {
+                calls += 1;
+                Ok(statuses[calls - 1])
+            },
+            restarting,
+        )
+        .unwrap();
+        (calls, status)
+    };
+    // Each pass finds what the writer added during the one before, less each time, until a
+    // restart would copy only a few frames while it holds the writer back.
+    let busy_writer = [
+        (false, 20_000, 20_000),
+        (false, 27_000, 27_000),
+        (false, 29_100, 29_100),
+        (false, 29_400, 29_400),
+        (false, 29_450, 29_450),
+    ];
+    assert_eq!(run(&busy_writer, true), (4, busy_writer[3]));
+    assert_eq!(run(&busy_writer, false), (1, busy_writer[0]));
+    // A pass held back by a reader, a busy one and an empty WAL end at once.
+    for first in [
+        (false, 20_000, 19_000),
+        (true, 20_000, 20_000),
+        (false, 0, 0),
+    ] {
+        assert_eq!(run(&[first], true), (1, first));
+    }
+    // A pass that stops short of a later frame leaves the restart to the next round.
+    let held = [(false, 20_000, 20_000), (false, 26_000, 25_000)];
+    assert_eq!(run(&held, true), (2, held[1]));
+    // A writer that started the WAL over meanwhile leaves nothing to chase.
+    let restarted = [(false, 20_000, 20_000), (false, 300, 300)];
+    assert_eq!(run(&restarted, true), (2, restarted[1]));
+    // A writer that outruns every pass gets a bounded number of them.
+    let outrun: Vec<(bool, i64, i64)> = (1..=20)
+        .map(|pass| (false, pass * 10_000, pass * 10_000))
+        .collect();
+    assert_eq!(
+        run(&outrun, true),
+        (1 + CATCH_UP_PASSES, outrun[CATCH_UP_PASSES])
+    );
+    // A failed pass ends the round with its error.
+    let mut calls = 0;
+    let failed = catch_up(
+        || {
+            calls += 1;
+            if calls == 1 {
+                Ok((false, 20_000, 20_000))
+            } else {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                    None,
+                ))
+            }
+        },
+        true,
+    );
+    assert!(failed.is_err());
+    assert_eq!(calls, 2);
 }

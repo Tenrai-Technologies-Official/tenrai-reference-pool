@@ -75,16 +75,33 @@ impl Blocks {
     pub async fn page(&self, after: i64) -> Result<Vec<(Hash384, OpenBlock)>> {
         self.reader.read(move |c| read::open_page(c, after)).await
     }
-    pub async fn weights(&self, block: &OpenBlock) -> Result<Vec<(u32, u128)>> {
+    /// Open blocks and their committed splits, read in one query slot.
+    pub async fn open_with_splits(
+        &self,
+        ids: Vec<Hash384>,
+    ) -> Result<Vec<Option<(OpenBlock, Option<Vec<u8>>)>>> {
+        self.reader
+            .read(move |c| {
+                ids.into_iter()
+                    .map(|id| {
+                        let Some(block) = read::open(c, id)? else {
+                            return Ok(None);
+                        };
+                        let split = match block.mode {
+                            Mode::Solo => None,
+                            Mode::Pplns => read::split(c, block.id)?,
+                        };
+                        Ok(Some((block, split)))
+                    })
+                    .collect()
+            })
+            .await
+    }
+    pub fn weights(block: &OpenBlock, split: Option<Vec<u8>>) -> Result<Vec<(u32, u128)>> {
         if block.mode == Mode::Solo {
             return Ok(vec![(block.miner, 1)]);
         }
-        let id = block.id;
-        let bytes = self
-            .reader
-            .read(move |c| read::split(c, id))
-            .await?
-            .ok_or_else(|| anyhow!("open PPLNS block has no committed split"))?;
+        let bytes = split.ok_or_else(|| anyhow!("open PPLNS block has no committed split"))?;
         let weights =
             decode_split(&bytes).ok_or_else(|| anyhow!("invalid committed PPLNS split"))?;
         ensure!(!weights.is_empty(), "empty committed PPLNS split");

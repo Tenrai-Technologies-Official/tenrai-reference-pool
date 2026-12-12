@@ -111,21 +111,19 @@ fn the_actual_global_cap_keeps_existing_names_usable_and_refuses_new_ones() {
 #[test]
 fn every_financial_reference_and_recent_worker_survives_alias_retirement() {
     let mut connection = memory();
+    // As the writer does, the share of rig1 and the receipt of rig2 carry the time they were seen.
     for id in 1..=5 {
-        assert_eq!(
-            add(
-                &mut connection,
-                1,
-                &format!("rig{id}"),
-                if id == 4 { 20 } else { 1 }
-            ),
-            id
-        );
+        let seen = match id {
+            1 | 2 => 5,
+            4 => 20,
+            _ => 1,
+        };
+        assert_eq!(add(&mut connection, 1, &format!("rig{id}"), seen), id);
     }
     connection.execute_batch(
-        "INSERT INTO shares VALUES(1,1,1,1,100);
+        "INSERT INTO shares VALUES(1,5,1,1,100);
          INSERT INTO accepted_work(job_id,nonce,fingerprint,id,time,miner_id,worker_id,mode,weight,window_end)
-         VALUES(zeroblob(48),zeroblob(32),zeroblob(48),1,1,1,2,0,100,10);
+         VALUES(zeroblob(48),zeroblob(32),zeroblob(48),1,5,1,2,0,100,10);
          INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,found_at,network_difficulty,round_work,fee_bps)
          VALUES(1,'original-found-work',0,2,1,3,0,10,1,100,100,0);",
     ).unwrap();
@@ -148,6 +146,57 @@ fn every_financial_reference_and_recent_worker_survives_alias_retirement() {
         add(&mut connection, 1, "rig5", 30),
         6,
         "a retired alias never reuses its old ID"
+    );
+}
+
+#[test]
+fn an_alias_seen_at_the_oldest_share_or_receipt_waits_until_those_are_gone() {
+    let mut connection = memory();
+    for id in 1..=3 {
+        assert_eq!(add(&mut connection, 1, &format!("rig{id}"), 5), id);
+    }
+    connection.execute_batch(
+        "INSERT INTO shares VALUES(1,5,1,1,100);
+         INSERT INTO accepted_work(job_id,nonce,fingerprint,id,time,miner_id,worker_id,mode,weight,window_end)
+         VALUES(zeroblob(48),zeroblob(32),zeroblob(48),1,5,1,2,0,100,10);",
+    ).unwrap();
+    assert!(!prune(&mut connection, 10));
+    assert_eq!(
+        count(&connection),
+        3,
+        "rig3 holds nothing but was seen then"
+    );
+    connection.execute_batch("DELETE FROM shares").unwrap();
+    assert!(!prune(&mut connection, 10));
+    assert_eq!(
+        count(&connection),
+        3,
+        "the oldest receipt still covers them"
+    );
+    connection
+        .execute_batch("DELETE FROM accepted_work")
+        .unwrap();
+    assert!(!prune(&mut connection, 10));
+    assert_eq!(count(&connection), 0);
+}
+
+#[test]
+fn alias_retirement_reads_the_oldest_share_and_receipt_through_their_time_indexes() {
+    let connection = memory();
+    let plan = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {RETIRE_UNREFERENCED}"))
+        .unwrap()
+        .query_map(params![1, 10], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    for index in ["shares_time", "accepted_work_retirement", "blocks_worker"] {
+        assert!(plan.contains(index), "{plan}");
+    }
+    assert!(
+        !plan.contains("SCAN shares") && !plan.contains("SCAN accepted_work"),
+        "{plan}"
     );
 }
 

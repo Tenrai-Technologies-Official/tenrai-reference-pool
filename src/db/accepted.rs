@@ -7,7 +7,9 @@ mod apply;
 pub mod pending;
 pub mod read;
 mod window;
+#[cfg(test)]
 pub(super) use apply::apply;
+pub(super) use apply::apply_bounded;
 pub use window::window;
 
 /// Admission cap for active addresses in the longer of 24 hours and the PPLNS lookback.
@@ -19,6 +21,51 @@ pub const MAX_ACCEPTING: usize = 128;
 pub const MAX_OPEN_BLOCKS: usize = 65_536;
 pub const MAX_BODY_HEX: usize = 2 * 46 * 1024;
 const ACTIVE_KEPT_MILLIS: u64 = 86_400_000;
+/// Minimum interval between participant and source timestamp updates.
+const SEEN_STEP_MILLIS: u64 = 1_000;
+const RECOUNT_EVERY: u64 = 4_096;
+
+/// The writer's upper bound on open blocks, recounted periodically and near the cap.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub(in crate::db) struct OpenBound {
+    open: Option<u64>,
+    since_count: u64,
+}
+
+impl OpenBound {
+    pub(in crate::db) fn admit(&mut self, transaction: &Transaction<'_>) -> Result<()> {
+        let open = match self.open {
+            Some(open)
+                if self.since_count < RECOUNT_EVERY
+                    && open.saturating_add(RECOUNT_EVERY) < MAX_OPEN_BLOCKS as u64 =>
+            {
+                open
+            }
+            _ => {
+                self.since_count = 0;
+                transaction.query_row("SELECT COUNT(*) FROM blocks WHERE status<2", [], |row| {
+                    row.get(0)
+                })?
+            }
+        };
+        ensure!(
+            open < MAX_OPEN_BLOCKS as u64,
+            "the durable found-block backlog is full"
+        );
+        self.open = Some(open + 1);
+        self.since_count += 1;
+        Ok(())
+    }
+
+    /// A block recorded without admission still raises the bound.
+    pub(in crate::db) fn added(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            *open += 1;
+            self.since_count += 1;
+        }
+    }
+}
 
 pub struct FoundWork {
     pub header: [u8; HEADER_BYTES],

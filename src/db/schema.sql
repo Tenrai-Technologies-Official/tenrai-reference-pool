@@ -57,7 +57,6 @@ CREATE TABLE IF NOT EXISTS blocks (
   done_at INTEGER,
   reason TEXT
 );
-CREATE INDEX IF NOT EXISTS blocks_open ON blocks (status) WHERE status < 2;
 CREATE INDEX IF NOT EXISTS blocks_miner ON blocks (miner_id, id);
 CREATE INDEX IF NOT EXISTS blocks_mode ON blocks (mode, id);
 CREATE INDEX IF NOT EXISTS blocks_found ON blocks (found_at);
@@ -208,6 +207,4 @@ CREATE TABLE IF NOT EXISTS worker_catalogue (
   gc_through INTEGER NOT NULL CHECK(typeof(gc_through)='integer' AND gc_through BETWEEN gc_after AND last_id)
 );
 INSERT OR IGNORE INTO worker_catalogue VALUES(1,0,0,0,0);
-CREATE INDEX IF NOT EXISTS shares_worker ON shares(worker_id);
-CREATE INDEX IF NOT EXISTS accepted_work_worker ON accepted_work(worker_id);
 CREATE INDEX IF NOT EXISTS blocks_worker ON blocks(worker_id);

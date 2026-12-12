@@ -1,3 +1,4 @@
+mod saved;
 pub mod target;
 pub mod template;
 #[allow(
@@ -11,7 +12,7 @@ pub mod template;
 pub mod tenq;
 
 use crate::chain::Network;
-use std::{fmt, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 pub const PREIMAGE_BYTES: usize = tenq::POW_PREIMAGE_BYTES;
 
@@ -44,7 +45,7 @@ pub struct Hasher {
     epoch: u32,
     seed: [u8; 64],
     cache: Arc<Vec<u32>>,
-    dataset: Option<Vec<u32>>,
+    dataset: Option<Arc<Vec<u32>>>,
     // Drop the allocations before releasing the process lease.
     _process_owner: Option<crate::db::ProcessLease>,
 }
@@ -122,24 +123,80 @@ impl Hasher {
     }
 
     pub fn add_dataset(&mut self, threads: usize) -> Result<(), Missing> {
-        self.add_dataset_until(threads, || false).map(|_| ())
+        self.add_dataset_until(threads, None, || false).map(|_| ())
     }
 
+    /// Loads a verified node dataset or builds one locally.
     pub(crate) fn add_dataset_until(
         &mut self,
         threads: usize,
+        saved: Option<&Path>,
         should_stop: impl Fn() -> bool + Sync,
     ) -> Result<bool, Missing> {
         let bytes = tenq::dataset_words(self.profile).map_or(0, |words| words as u64 * 4);
+        if let Some(directory) = saved
+            && let Some(words) = tenq::dataset_words(self.profile)
+            && let Some(dataset) = saved::load(
+                directory,
+                &self.chain,
+                self.profile,
+                self.epoch,
+                words,
+                &should_stop,
+            )
+        {
+            let matches = self.matches_cache(&dataset);
+            if should_stop() {
+                return Ok(false);
+            }
+            if matches {
+                tracing::info!(
+                    "the TenQ dataset of epoch {} comes from the node's saved file",
+                    self.epoch
+                );
+                self.dataset = Some(Arc::new(dataset));
+                return Ok(true);
+            }
+            tracing::warn!(
+                "the node's saved TenQ dataset of epoch {} does not match the cache; it is built here",
+                self.epoch
+            );
+        }
+        if should_stop() {
+            return Ok(false);
+        }
         let dataset = build_dataset(self.profile, &self.cache, &self.seed, threads, &should_stop);
         match dataset {
             Some(dataset) => {
-                self.dataset = Some(dataset);
+                self.dataset = Some(Arc::new(dataset));
                 Ok(true)
             }
             None if should_stop() => Ok(false),
             None => Err(Missing::Allocation { bytes }),
         }
+    }
+
+    /// Whether the node has saved the dataset of `epoch` in `directory`.
+    pub(crate) fn saved_by_node(directory: &Path, profile: u32, epoch: u32) -> bool {
+        saved::exists(directory, profile, epoch)
+    }
+
+    /// Items spread over the whole dataset, computed again from the light cache.
+    fn matches_cache(&self, dataset: &[u32]) -> bool {
+        const SAMPLES: usize = 256;
+        let Some(profile) = tenq::profile(self.profile) else {
+            return false;
+        };
+        if dataset.len() != profile.dataset_words() || self.cache.len() != profile.cache_words() {
+            return false;
+        }
+        let items = dataset.len() / tenq::ITEM_WORDS;
+        (0..SAMPLES).all(|sample| {
+            let index = (sample * items / SAMPLES + sample * 7) % items;
+            let mut item = [0_u32; tenq::ITEM_WORDS];
+            tenq::dataset_item(&profile, &self.cache, &self.seed, index as u32, &mut item);
+            dataset[index * tenq::ITEM_WORDS..(index + 1) * tenq::ITEM_WORDS] == item
+        })
     }
 
     pub const fn is_full(&self) -> bool {

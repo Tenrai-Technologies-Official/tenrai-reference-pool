@@ -1,4 +1,7 @@
-use super::{BlockIds, BlockStatus, PayoutStatus, Reader, bundle::CommitBundle, int, put_setting};
+use super::{
+    BlockIds, BlockStatus, PayoutStatus, Reader, accepted::OpenBound, bundle::CommitBundle, int,
+    put_setting,
+};
 use crate::{CANDIDATE_WORKERS, chain::Hash384, config::Mode};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -394,6 +397,7 @@ struct Shared<'a> {
 }
 
 fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, shared: &Shared<'_>) {
+    let mut open = OpenBound::default();
     let waker = Waker::from(Arc::new(WriterWake(thread::current())));
     let mut context = Context::from_waker(&waker);
     while let Some(first) = receiver.blocking_recv() {
@@ -412,6 +416,7 @@ fn run(mut connection: Connection, mut receiver: mpsc::Receiver<Op>, shared: &Sh
             gather,
             shared.timings,
             shared.outbox,
+            &mut open,
         );
         if stopping {
             return;
@@ -532,6 +537,7 @@ fn commit(connection: &mut Connection, batch: Vec<Op>, ids: &BlockIds) {
         Duration::ZERO,
         &Default::default(),
         &Default::default(),
+        &mut OpenBound::default(),
     );
 }
 
@@ -542,6 +548,7 @@ fn commit_with_gather(
     gather: Duration,
     timings: &commit_timing::CommitTimings,
     outbox: &OutboxSignals,
+    open: &mut OpenBound,
 ) {
     let started = Instant::now();
     let count = batch.len();
@@ -594,6 +601,7 @@ fn commit_with_gather(
         "NORMAL"
     };
     let mut rows = BlockRows::default();
+    let mut pending_open = *open;
     let (mut lock_time, mut apply_time, mut sync_time) =
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let result = (|| -> Result<()> {
@@ -607,7 +615,7 @@ fn commit_with_gather(
         let apply_started = Instant::now();
         let applied = batch
             .into_iter()
-            .try_for_each(|op| apply(&transaction, op, &mut replies, &mut rows));
+            .try_for_each(|op| apply(&transaction, op, &mut replies, &mut rows, &mut pending_open));
         apply_time = apply_started.elapsed();
         applied?;
         let sync_started = Instant::now();
@@ -617,6 +625,7 @@ fn commit_with_gather(
         Ok(())
     })();
     if result.is_ok() {
+        *open = pending_open;
         let mut ready = [false; CANDIDATE_WORKERS];
         for (_, id) in &rows.added {
             ready[id.rem_euclid(CANDIDATE_WORKERS as i64) as usize] = true;
@@ -678,6 +687,7 @@ fn apply(
     op: Op,
     replies: &mut Vec<Reply>,
     rows: &mut BlockRows,
+    open: &mut OpenBound,
 ) -> Result<()> {
     match op {
         Op::AcceptWork {
@@ -686,10 +696,10 @@ fn apply(
             pending: _,
             done,
         } => {
-            accepted::apply(transaction, *request, done, replies, rows)?;
+            accepted::apply(transaction, *request, done, replies, rows, open)?;
         }
         Op::AcceptBatch { requests, done, .. } => {
-            accepted::apply_batch(transaction, requests, done, replies, rows)?;
+            accepted::apply_batch(transaction, requests, done, replies, rows, open)?;
         }
         Op::ReplayWork {
             job,
@@ -745,10 +755,14 @@ fn apply(
                     worker,
                     int(weight.into())
                 ])?;
+            // Alias retirement relies on every share's worker being seen no earlier than the share.
+            transaction
+                .prepare_cached("UPDATE workers SET last_seen=MAX(last_seen,?2) WHERE id=?1")?
+                .execute(params![worker, int(time.into())])?;
         }
         Op::Telemetry(record) => record.apply(transaction)?,
         Op::BlockFound { block, done } => {
-            accepted::record_block(transaction, block, done, replies, rows)?
+            accepted::record_block(transaction, block, done, replies, rows, open)?
         }
         Op::BlockProgress { rows, done } => {
             accepted::progress(transaction, &rows)?;

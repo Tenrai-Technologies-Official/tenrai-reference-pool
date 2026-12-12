@@ -180,7 +180,7 @@ async fn cancelling_a_dataset_drains_the_worker_without_installing_partial_work(
         let builder = std::thread::current().id();
         let checks = AtomicUsize::new(0);
         let completed = hasher
-            .add_dataset_until(1, || {
+            .add_dataset_until(1, None, || {
                 if std::thread::current().id() != builder
                     && checks.fetch_add(1, Ordering::Relaxed) == 1
                 {

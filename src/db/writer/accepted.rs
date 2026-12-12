@@ -157,8 +157,9 @@ pub(super) fn apply(
     done: oneshot::Sender<Result<AcceptedReceipt, String>>,
     replies: &mut Vec<Reply>,
     rows: &mut BlockRows,
+    open: &mut OpenBound,
 ) -> Result<()> {
-    match apply_one(transaction, request)? {
+    match apply_one(transaction, request, open)? {
         Ok(receipt) => {
             note_block(rows, &receipt);
             replies.push(answer(done, receipt));
@@ -174,10 +175,11 @@ pub(super) fn apply_batch(
     done: oneshot::Sender<Result<Vec<AcceptedReceipt>, String>>,
     replies: &mut Vec<Reply>,
     rows: &mut BlockRows,
+    open: &mut OpenBound,
 ) -> Result<()> {
     let mut receipts = Vec::with_capacity(requests.len());
     for (request, _) in requests {
-        match apply_one(transaction, request)? {
+        match apply_one(transaction, request, open)? {
             Ok(receipt) => {
                 note_block(rows, &receipt);
                 receipts.push(receipt);
@@ -196,9 +198,10 @@ pub(super) fn apply_batch(
 fn apply_one(
     transaction: &Transaction<'_>,
     request: AcceptedWork,
+    open: &mut OpenBound,
 ) -> Result<Result<AcceptedReceipt, String>> {
     transaction.execute_batch("SAVEPOINT accept_one_work")?;
-    match crate::db::accepted::apply(transaction, request) {
+    match crate::db::accepted::apply_bounded(transaction, request, open) {
         Ok(receipt) => {
             transaction.execute_batch("RELEASE accept_one_work")?;
             Ok(Ok(receipt))
@@ -234,7 +237,9 @@ pub(super) fn record_block(
     done: oneshot::Sender<Result<i64, String>>,
     replies: &mut Vec<Reply>,
     rows: &mut BlockRows,
+    open: &mut OpenBound,
 ) -> Result<()> {
+    open.added();
     transaction
         .prepare_cached(
             "INSERT INTO blocks (hash, mode, status, miner_id, worker_id, height, window_end,

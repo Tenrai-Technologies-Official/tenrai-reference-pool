@@ -102,8 +102,7 @@ impl Ledger {
             return;
         }
         // Settle the original work and split once, including on RPC replay.
-        self.credit_many(reward.created, &[(id, reward.amount)])
-            .await;
+        self.settle(vec![(id, reward.amount, reward.created)]).await;
     }
 }
 

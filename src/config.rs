@@ -168,6 +168,7 @@ pub struct Config {
     pub commit_bundle: Duration,
     /// A file whose window replaces `commit_bundle` while it exists.
     pub commit_bundle_file: Option<PathBuf>,
+    pub tenq_datasets: Option<PathBuf>,
     /// How long a credited block keeps its PPLNS split; zero drops it at the next prune.
     pub keep_block_splits: Duration,
     pub keep_blocks: Option<Duration>,
@@ -292,6 +293,7 @@ impl Config {
             db: cli.db.clone(),
             commit_bundle: Duration::from_millis(cli.commit_bundle_ms),
             commit_bundle_file: cli.commit_bundle_file.clone(),
+            tenq_datasets: cli.tenq_datasets.clone(),
             keep_block_splits: days(cli.keep_block_splits),
             keep_blocks: (cli.keep_blocks > 0).then(|| days(cli.keep_blocks)),
             keep_blocks_max: (cli.keep_blocks_max > 0).then_some(cli.keep_blocks_max),

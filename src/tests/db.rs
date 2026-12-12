@@ -392,6 +392,38 @@ fn sqlite_runtime_is_patched_and_unsigned_money_and_heights_do_not_wrap() {
     remove(&path);
 }
 
+#[test]
+fn a_checkpoint_leaves_the_wal_at_its_working_size() {
+    let path = temp_path("wal_size").with_extension("sqlite");
+    let connection = crate::db::connect(&path, false).unwrap();
+    connection
+        .execute_batch("CREATE TABLE filler (data BLOB NOT NULL)")
+        .unwrap();
+    for _ in 0..72 {
+        connection
+            .execute("INSERT INTO filler VALUES (zeroblob(1048576))", [])
+            .unwrap();
+    }
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let grown = std::fs::metadata(&wal).unwrap().len();
+    assert!(grown > 70 << 20);
+    connection
+        .query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(()))
+        .unwrap();
+    connection
+        .execute("DELETE FROM filler WHERE rowid = 1", [])
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&wal).unwrap().len(),
+        grown,
+        "the next commit overwrites the WAL from its start instead of cutting it back"
+    );
+    drop(connection);
+    remove(&path);
+}
+
 #[tokio::test]
 async fn background_reads_leave_the_request_readers_free() {
     let (_writer, reader, path) = open_temp();

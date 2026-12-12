@@ -36,7 +36,8 @@ const MIN_SUPPORTED_SCHEMA: i64 = 4;
 const READERS: usize = 4;
 /// Checkpoint on a separate connection to keep writes moving.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
-const WAL_LIMIT_BYTES: i64 = 64 << 20;
+/// A WAL kept at its working size is overwritten in place; regrowing it costs a file system journal commit per sync.
+const WAL_LIMIT_BYTES: i64 = 1 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockStatus {
@@ -190,6 +191,12 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(SCHEMA)?;
+    // blocks_open_id covers both the count and the ordered scan.
+    transaction.execute_batch("DROP INDEX IF EXISTS blocks_open")?;
+    // Alias retirement uses the oldest share and receipt timestamps.
+    transaction.execute_batch(
+        "DROP INDEX IF EXISTS shares_worker; DROP INDEX IF EXISTS accepted_work_worker;",
+    )?;
     if payload_layout::holds_hex(&transaction)? {
         payload_layout::to_bytes(&transaction)?;
     }

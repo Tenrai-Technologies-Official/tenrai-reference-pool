@@ -331,6 +331,12 @@ pub struct Cli {
     pub commit_bundle_file: Option<PathBuf>,
     #[arg(
         long,
+        value_name = "DIR",
+        help = "Read verified TenQ datasets from the local node directory"
+    )]
+    pub tenq_datasets: Option<PathBuf>,
+    #[arg(
+        long,
         help = "Restore the previous database schema, then exit; requires the pool to be stopped"
     )]
     pub downgrade_database: bool,

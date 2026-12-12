@@ -1,4 +1,4 @@
-use super::{FLUSH_DELAY, Gathering, Op, WriterWake};
+use super::{FLUSH_DELAY, Gathering, NewBlock, Op, OpenBound, WriterWake, commit_with_gather};
 use std::{
     sync::Arc,
     task::{Context, Waker},
@@ -92,4 +92,56 @@ fn without_a_window_shares_wait_the_short_delay_only() {
     assert_eq!(batch.len(), 1);
     assert!(elapsed >= super::SHORT_FLUSH_DELAY, "{elapsed:?}");
     assert!(elapsed < FLUSH_DELAY / 2, "{elapsed:?}");
+}
+
+#[test]
+fn a_rolled_back_batch_leaves_the_open_block_count_unchanged() {
+    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(crate::db::SCHEMA).unwrap();
+    let mut open = OpenBound::default();
+    let transaction = connection.transaction().unwrap();
+    open.admit(&transaction).unwrap();
+    transaction.commit().unwrap();
+    let before = open;
+    let (done, mut reply) = oneshot::channel();
+    let found = Op::BlockFound {
+        block: NewBlock {
+            hash: "aa".repeat(48),
+            mode: crate::config::Mode::Solo,
+            miner: 1,
+            worker: 1,
+            height: 1,
+            window_end: 1,
+            found_at: 1,
+            network_difficulty: 1,
+            round_work: 1,
+            fee_bps: 0,
+            share_id: None,
+            window_work: None,
+            window_shares: None,
+            split: None,
+        },
+        done,
+    };
+    let invalid = Op::BlockProgress {
+        rows: vec![
+            (
+                crate::chain::Hash384([0; 48]),
+                crate::blocks::Stage::Registered
+            );
+            257
+        ],
+        done: oneshot::channel().0,
+    };
+    commit_with_gather(
+        &mut connection,
+        vec![found, invalid],
+        &Default::default(),
+        Duration::ZERO,
+        &Default::default(),
+        &Default::default(),
+        &mut open,
+    );
+    assert!(reply.try_recv().unwrap().is_err());
+    assert_eq!(open, before);
 }

@@ -6,9 +6,18 @@ use crate::{
     pplns::encode_split,
 };
 
+#[cfg(test)]
 pub(in crate::db) fn apply(
     transaction: &Transaction<'_>,
     request: AcceptedWork,
+) -> Result<AcceptedReceipt> {
+    apply_bounded(transaction, request, &mut OpenBound::default())
+}
+
+pub(in crate::db) fn apply_bounded(
+    transaction: &Transaction<'_>,
+    request: AcceptedWork,
+    open: &mut OpenBound,
 ) -> Result<AcceptedReceipt> {
     ensure!(
         domain_hash(b"TRAI_POOL_ACCEPTED_WORK_V1", &[&request.header]) == request.fingerprint,
@@ -76,25 +85,38 @@ pub(in crate::db) fn apply(
     transaction
         .prepare_cached("UPDATE workers SET accepted=?2,last_seen=MAX(last_seen,?3) WHERE id=?1")?
         .execute(params![worker, accepted, i64::try_from(at)?])?;
-    transaction
-        .prepare_cached(
-            "INSERT INTO accepted_participants(miner_id,last_seen) VALUES(?1,?2)
-             ON CONFLICT(miner_id) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
-        )?
-        .execute(params![miner, i64::try_from(at)?])?;
+    if active.is_none_or(|seen| seen.saturating_add(SEEN_STEP_MILLIS) <= at) {
+        transaction
+            .prepare_cached(
+                "INSERT INTO accepted_participants(miner_id,last_seen) VALUES(?1,?2)
+                 ON CONFLICT(miner_id) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
+            )?
+            .execute(params![miner, i64::try_from(at)?])?;
+    }
     if let Some(source) = request.source {
-        transaction
-            .prepare_cached(
-                "INSERT INTO share_sources(miner_id,source,last_seen) VALUES(?1,?2,?3)
-                 ON CONFLICT(miner_id,source) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
-            )?
-            .execute(params![miner, source.as_slice(), i64::try_from(at)?])?;
-        transaction
-            .prepare_cached(
-                "DELETE FROM share_sources WHERE miner_id=?1 AND source NOT IN (
-                 SELECT source FROM share_sources WHERE miner_id=?1 ORDER BY last_seen DESC,source DESC LIMIT 16)",
-            )?
-            .execute([miner])?;
+        let seen = transaction
+            .prepare_cached("SELECT last_seen FROM share_sources WHERE miner_id=?1 AND source=?2")?
+            .query_row(params![miner, source.as_slice()], |row| {
+                row.get::<_, u64>(0)
+            })
+            .optional()?;
+        if seen.is_none_or(|seen| seen.saturating_add(SEEN_STEP_MILLIS) <= at) {
+            transaction
+                .prepare_cached(
+                    "INSERT INTO share_sources(miner_id,source,last_seen) VALUES(?1,?2,?3)
+                     ON CONFLICT(miner_id,source) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen)",
+                )?
+                .execute(params![miner, source.as_slice(), i64::try_from(at)?])?;
+        }
+        // Only a new source can push one beyond the sixteen kept.
+        if seen.is_none() {
+            transaction
+                .prepare_cached(
+                    "DELETE FROM share_sources WHERE miner_id=?1 AND source NOT IN (
+                     SELECT source FROM share_sources WHERE miner_id=?1 ORDER BY last_seen DESC,source DESC LIMIT 16)",
+                )?
+                .execute([miner])?;
+        }
     }
     if request.key.mode == Mode::Pplns {
         transaction
@@ -131,14 +153,7 @@ pub(in crate::db) fn apply(
                 found.header == request.header && found.window_end == request.window_end,
                 "found-block intent differs from accepted proof"
             );
-            let open: u64 =
-                transaction.query_row("SELECT COUNT(*) FROM blocks WHERE status<2", [], |row| {
-                    row.get(0)
-                })?;
-            ensure!(
-                open < MAX_OPEN_BLOCKS as u64,
-                "the durable found-block backlog is full"
-            );
+            open.admit(transaction)?;
             let hash = block_id(&found.header);
             let window = if request.key.mode == Mode::Pplns {
                 Some(super::window(

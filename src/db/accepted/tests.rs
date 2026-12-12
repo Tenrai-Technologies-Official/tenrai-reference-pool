@@ -699,3 +699,136 @@ async fn a_found_block_on_the_genesis_anchor_commits_before_its_receipt_and_surv
 }
 
 mod retirement_race;
+
+fn open_blocks(connection: &rusqlite::Connection, from: u64, count: u64, status: i64) {
+    let mut insert = connection
+        .prepare(
+            "INSERT INTO blocks(hash,mode,status,miner_id,worker_id,height,window_end,
+             found_at,network_difficulty,round_work,fee_bps) VALUES (printf('%096x',?1),0,?2,1,1,1,10,1,10,10,0)",
+        )
+        .unwrap();
+    for id in from..from + count {
+        insert
+            .execute(rusqlite::params![id as i64, status])
+            .unwrap();
+    }
+}
+
+#[test]
+fn the_open_block_bound_counts_rarely_never_undercounts_and_still_refuses_at_the_cap() {
+    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(db::SCHEMA).unwrap();
+    open_blocks(&connection, 1, 100, 0);
+    let transaction = connection.transaction().unwrap();
+    let mut bound = OpenBound::default();
+    bound.admit(&transaction).unwrap();
+    assert_eq!(bound.open, Some(101));
+    // Blocks closed meanwhile only lower the real count; the bound stays above it.
+    transaction
+        .execute("UPDATE blocks SET status=2 WHERE id<=50", [])
+        .unwrap();
+    for _ in 1..RECOUNT_EVERY {
+        bound.admit(&transaction).unwrap();
+    }
+    assert_eq!(bound.open, Some(100 + RECOUNT_EVERY));
+    bound.admit(&transaction).unwrap();
+    assert_eq!(
+        bound.open,
+        Some(51),
+        "counted again after the recount interval"
+    );
+    bound.added();
+    assert_eq!(bound.open, Some(52));
+    transaction.commit().unwrap();
+
+    open_blocks(&connection, 1_000, MAX_OPEN_BLOCKS as u64 - 50, 1);
+    let transaction = connection.transaction().unwrap();
+    let mut bound = OpenBound::default();
+    let refused = bound.admit(&transaction).unwrap_err();
+    assert!(refused.to_string().contains("backlog is full"), "{refused}");
+    transaction
+        .execute(
+            "UPDATE blocks SET status=3 WHERE id=(SELECT MIN(id) FROM blocks WHERE status=1)",
+            [],
+        )
+        .unwrap();
+    bound.admit(&transaction).unwrap();
+    open_blocks(&transaction, 10_000_000, 1, 0);
+    assert!(
+        bound.admit(&transaction).is_err(),
+        "near the cap each admission counts"
+    );
+}
+
+#[test]
+fn last_seen_moves_in_steps_and_only_a_new_source_trims_the_kept_sixteen() {
+    let mut c = memory();
+    let seen = |c: &Connection| -> (u64, u64) {
+        c.query_row(
+            "SELECT (SELECT last_seen FROM accepted_participants),(SELECT MAX(last_seen) FROM share_sources)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let share = |c: &mut Connection, number: u64, time: u64, source: [u8; 16]| {
+        let tx = c.transaction().unwrap();
+        let mut work = request(number, Mode::Pplns, "miner");
+        work.time = time;
+        work.source = Some(source);
+        apply(&tx, work).unwrap();
+        tx.commit().unwrap();
+    };
+    for (number, time) in [(1, 1_000), (2, 1_500), (3, 1_999)] {
+        share(&mut c, number, time, [9; 16]);
+    }
+    assert_eq!(
+        seen(&c),
+        (1_000, 1_000),
+        "within one step nothing is rewritten"
+    );
+    share(&mut c, 4, 2_000, [9; 16]);
+    assert_eq!(seen(&c), (2_000, 2_000));
+    let accepted: u64 = c
+        .query_row("SELECT accepted FROM workers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(accepted, 4, "every share still counts");
+    for source in 0..17_u8 {
+        share(
+            &mut c,
+            10 + u64::from(source),
+            3_000 + u64::from(source),
+            [source; 16],
+        );
+    }
+    let (kept, oldest): (u64, Vec<u8>) = c
+        .query_row(
+            "SELECT COUNT(*),(SELECT source FROM share_sources ORDER BY last_seen LIMIT 1) FROM share_sources",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, 16, "the seventeenth source pushes the oldest out");
+    assert_eq!(oldest, [1; 16]);
+}
+
+#[test]
+fn open_blocks_are_counted_and_walked_through_their_one_partial_index() {
+    let c = memory();
+    for query in [
+        "SELECT COUNT(*) FROM blocks WHERE status<2",
+        "SELECT id FROM blocks WHERE status<2 ORDER BY id",
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert!(
+            plan.iter().any(|row| row.contains("blocks_open_id")),
+            "{query}: {plan:?}"
+        );
+    }
+}

@@ -1,7 +1,7 @@
 //! Settle persisted block rewards in bounded batches.
 use crate::{
     accounting::split,
-    blocks::Stage,
+    blocks::{Blocks, OpenBlock, Stage},
     chain::Hash384,
     config::format_trai,
     db::{BlockCredit, BlockStatus, Op, now_millis},
@@ -9,11 +9,12 @@ use crate::{
     node::{NodeClient, events::ChainEvent},
 };
 use std::{
+    collections::{BTreeMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{MissedTickBehavior, interval, sleep},
 };
 mod reward_recovery;
@@ -24,6 +25,11 @@ const SAVE_HEIGHT_EVERY: u64 = 64;
 const REPORT_EVERY: Duration = Duration::from_secs(30);
 const HEAD_RETRIES: u32 = 10;
 const HEAD_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Blocks read in one query slot.
+const READ_BLOCKS: usize = 256;
+/// Target credit count per writer request.
+const CREDIT_ENTRIES: usize = 16_384;
+const CREDITS_IN_FLIGHT: usize = 4;
 
 pub struct Ledger {
     hub: Arc<Hub>,
@@ -34,6 +40,12 @@ pub struct Ledger {
     lookup_after: i64,
     report: Report,
     reward_wallet: Option<crate::wallet::Wallet>,
+}
+/// A reward booking queued at the writer.
+struct Booking {
+    cut: u64,
+    closed: Vec<(Hash384, OpenBlock, u64, u64)>,
+    answer: oneshot::Receiver<Result<u64, String>>,
 }
 #[derive(Default)]
 struct Report {
@@ -67,6 +79,7 @@ impl Ledger {
         lookups.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 event=events.recv()=>match event {
                     Some(ChainEvent::Head(_))=>self.refresh_head().await,
                     Some(ChainEvent::Cut(height))=>self.process_cut_hint(height).await,
@@ -157,61 +170,96 @@ impl Ledger {
             tracing::warn!("cannot persist finalized work progress: {error:#}");
         }
         let paid = cut.rewards.unwrap_or_default();
-        for batch in paid.chunks(16) {
-            self.credit_many(height, batch).await;
-        }
+        self.settle(
+            paid.into_iter()
+                .map(|(id, reward)| (id, reward, height))
+                .collect(),
+        )
+        .await;
         if height.saturating_sub(self.saved_height) >= SAVE_HEIGHT_EVERY {
             // Reconcile open blocks even if a cut notification was dropped.
             self.hub.writer.send(Op::CutHeight(height));
             self.saved_height = height;
         }
     }
-    /// Materialize up to sixteen splits and settle them in one durable batch.
-    async fn credit_many(&mut self, cut: u64, paid: &[(Hash384, u64)]) {
-        if paid.is_empty() || paid.len() > 16 {
-            return;
+    /// Batches reward credits by cut. The SQL update prevents duplicate credits.
+    async fn settle(&mut self, rewards: Vec<(Hash384, u64, u64)>) {
+        let mut by_cut = BTreeMap::<u64, Vec<(Hash384, u64)>>::new();
+        for (id, reward, cut) in rewards {
+            by_cut.entry(cut).or_default().push((id, reward));
         }
-        let mut credits = Vec::with_capacity(paid.len());
-        let mut closed = Vec::with_capacity(paid.len());
-        for &(id, reward) in paid {
-            let block = match self.hub.blocks.get(id).await {
-                Ok(Some(block)) => block,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!("cannot read reward intent: {error:#}");
-                    continue;
+        let mut queued = VecDeque::new();
+        for (cut, paid) in by_cut {
+            for chunk in paid.chunks(READ_BLOCKS) {
+                let ids = chunk.iter().map(|(id, _)| *id).collect();
+                let found = match self.hub.blocks.open_with_splits(ids).await {
+                    Ok(found) => found,
+                    Err(error) => {
+                        tracing::warn!("cannot read reward intents: {error:#}");
+                        continue;
+                    }
+                };
+                let mut credits = Vec::new();
+                let mut closed = Vec::new();
+                let mut entries = 0;
+                for (&(id, reward), found) in chunk.iter().zip(found) {
+                    let Some((block, bytes)) = found else {
+                        continue;
+                    };
+                    let weights = match Blocks::weights(&block, bytes) {
+                        Ok(weights) => weights,
+                        Err(error) => {
+                            tracing::error!("cannot read committed split of {id}: {error:#}");
+                            continue;
+                        }
+                    };
+                    let split = match split(reward, block.fee_bps, &weights, &self.fee_recipients) {
+                        Ok(split) => split,
+                        Err(error) => {
+                            tracing::error!("cannot split reward of {id}: {error:#}");
+                            continue;
+                        }
+                    };
+                    entries += split.credits.len();
+                    credits.push(BlockCredit {
+                        id: block.id,
+                        reward,
+                        fee: split.fee,
+                        credits: split.credits,
+                    });
+                    closed.push((id, block, reward, split.fee));
+                    if entries >= CREDIT_ENTRIES {
+                        let (credits, closed) =
+                            (std::mem::take(&mut credits), std::mem::take(&mut closed));
+                        self.book(&mut queued, cut, credits, closed).await;
+                        entries = 0;
+                    }
                 }
-            };
-            let weights = match self.hub.blocks.weights(&block).await {
-                Ok(weights) => weights,
-                Err(error) => {
-                    tracing::error!("cannot read committed split of {id}: {error:#}");
-                    continue;
+                if !credits.is_empty() {
+                    self.book(&mut queued, cut, credits, closed).await;
                 }
-            };
-            let split = match split(reward, block.fee_bps, &weights, &self.fee_recipients) {
-                Ok(split) => split,
-                Err(error) => {
-                    tracing::error!("cannot split reward of {id}: {error:#}");
-                    continue;
-                }
-            };
-            let fee = split.fee;
-            credits.push(BlockCredit {
-                id: block.id,
-                reward,
-                fee,
-                credits: split.credits,
-            });
-            closed.push((id, block, reward, fee));
+            }
         }
-        if credits.is_empty() {
-            return;
+        while let Some(booking) = queued.pop_front() {
+            self.booked(booking).await;
+        }
+    }
+    async fn book(
+        &mut self,
+        queued: &mut VecDeque<Booking>,
+        cut: u64,
+        credits: Vec<BlockCredit>,
+        closed: Vec<(Hash384, OpenBlock, u64, u64)>,
+    ) {
+        while queued.len() >= CREDITS_IN_FLIGHT {
+            if let Some(oldest) = queued.pop_front() {
+                self.booked(oldest).await;
+            }
         }
         match self
             .hub
             .writer
-            .call(|done| Op::Credit {
+            .submit(|done| Op::Credit {
                 cut,
                 blocks: credits,
                 at: now_millis(),
@@ -219,29 +267,54 @@ impl Ledger {
             })
             .await
         {
-            Ok(credited) => {
-                self.saved_height = self.saved_height.max(cut);
-                // The SQL transaction owns settlement. Skip uncertain statistics.
-                let all = credited == closed.len() as u64;
-                for (id, block, reward, fee) in closed {
-                    self.hub.blocks.close(&id);
-                    if all {
-                        self.hub.stats.block_closed(block.mode, true);
-                        self.hub.stats.block_rewarded(block.found_at, reward);
-                        let report = &mut self.report;
-                        report.since.get_or_insert_with(Instant::now);
-                        report.blocks = report.blocks.saturating_add(1);
-                        report.amount = report.amount.saturating_add(reward);
-                        report.fee = report.fee.saturating_add(fee);
-                    }
-                }
-            }
+            Ok(answer) => queued.push_back(Booking {
+                cut,
+                closed,
+                answer,
+            }),
             Err(error) => {
                 tracing::error!("cannot book bounded reward batch at cut {cut}: {error:#}")
             }
         }
     }
-    /// Rotate through all open blocks, including those from missed cuts.
+    async fn booked(&mut self, booking: Booking) {
+        let Booking {
+            cut,
+            closed,
+            answer,
+        } = booking;
+        let credited = match answer.await {
+            Ok(Ok(credited)) => credited,
+            Ok(Err(error)) => {
+                tracing::error!("cannot book bounded reward batch at cut {cut}: {error}");
+                return;
+            }
+            Err(_) => {
+                tracing::error!(
+                    "cannot book bounded reward batch at cut {cut}: the database writer stopped"
+                );
+                return;
+            }
+        };
+        self.saved_height = self.saved_height.max(cut);
+        // Another process/replay may already have settled some rows. Exact money comes
+        // solely from the conditional SQL transaction; uncertain attribution skips stats.
+        let all = credited == closed.len() as u64;
+        for (id, block, reward, fee) in closed {
+            self.hub.blocks.close(&id);
+            if all {
+                self.hub.stats.block_closed(block.mode, true);
+                self.hub.stats.block_rewarded(block.found_at, reward);
+                let report = &mut self.report;
+                report.since.get_or_insert_with(Instant::now);
+                report.blocks = report.blocks.saturating_add(1);
+                report.amount = report.amount.saturating_add(reward);
+                report.fee = report.fee.saturating_add(fee);
+            }
+        }
+    }
+    /// The ID cursor rotates over all open rows, including old blocks whose cuts were missed.
+    /// Neither the persisted cut height nor an optional cache can skip an unpaid reward.
     async fn look_up(&mut self) {
         let mut page = match self.hub.blocks.page(self.lookup_after).await {
             Ok(page) => page,
@@ -265,6 +338,8 @@ impl Ledger {
         }
         let height = *self.heights.borrow();
         let mut recoveries = 0;
+        let mut stages = Vec::new();
+        let mut rewards = Vec::new();
         for (id, block) in page {
             // Leave unprocessed rows for the next pass.
             if recoveries == reward_recovery::MAX_RECOVERIES {
@@ -297,14 +372,8 @@ impl Ledger {
                 } else {
                     None
                 };
-                if let Some(stage) = stage
-                    && let Err(error) = self
-                        .hub
-                        .blocks
-                        .record_stages(&self.hub, &[(id, stage)])
-                        .await
-                {
-                    tracing::warn!("cannot persist recovered block progress: {error:#}");
+                if let Some(stage) = stage {
+                    stages.push((id, stage));
                 }
                 if let Some(reward) = state.reward {
                     match reward.paid() {
@@ -313,7 +382,7 @@ impl Ledger {
                                 .payable_from_height
                                 .or(state.execution_height)
                                 .unwrap_or(height);
-                            self.credit_many(cut, &[(id, amount)]).await;
+                            rewards.push((id, amount, cut));
                         }
                         Ok(None) => {}
                         Err(error) => tracing::warn!("cannot read reward of {id}: {error}"),
@@ -350,6 +419,12 @@ impl Ledger {
                 tracing::warn!("cannot close expired block {id}: {error:#}");
             }
         }
+        if !stages.is_empty()
+            && let Err(error) = self.hub.blocks.record_stages(&self.hub, &stages).await
+        {
+            tracing::warn!("cannot persist recovered block progress: {error:#}");
+        }
+        self.settle(rewards).await;
     }
     fn report_if_due(&mut self) {
         let Some(since) = self.report.since else {

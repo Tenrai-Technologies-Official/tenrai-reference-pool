@@ -18,6 +18,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(4);
 const RESTART_ABOVE_BYTES: u64 = 256 << 20;
 /// How long a restart may hold the writer back while it copies the last frames and readers leave.
 const RESTART_WAIT: Duration = Duration::from_millis(100);
+/// Target number of new frames before a restart.
+const RESTART_REMAINDER: i64 = 512;
+/// Maximum catch-up passes before one restart.
+const CATCH_UP_PASSES: usize = 8;
 const WAL_WARN_BYTES: u64 = 1 << 30;
 const WARN_EVERY: Duration = Duration::from_secs(600);
 
@@ -197,13 +201,36 @@ fn pass(
     bytes: u64,
     restart_above: u64,
 ) -> rusqlite::Result<(bool, i64, i64)> {
-    let status = checkpoint_once(connection)?;
+    let restarting = bytes >= restart_above;
+    let status = catch_up(|| checkpoint_once(connection), restarting)?;
     match status {
-        (false, frames, copied) if frames > 0 && frames == copied && bytes >= restart_above => {
+        (false, frames, copied) if frames > 0 && frames == copied && restarting => {
             restart_once(connection)
         }
         _ => Ok(status),
     }
+}
+
+/// Copies newly written frames before the restart takes the writer lock.
+fn catch_up(
+    mut copy: impl FnMut() -> rusqlite::Result<(bool, i64, i64)>,
+    restarting: bool,
+) -> rusqlite::Result<(bool, i64, i64)> {
+    let mut status = copy()?;
+    if !restarting {
+        return Ok(status);
+    }
+    for _ in 0..CATCH_UP_PASSES {
+        let (busy, frames, copied) = status;
+        if busy || frames <= 0 || frames != copied {
+            break;
+        }
+        status = copy()?;
+        if status.1 - frames <= RESTART_REMAINDER {
+            break;
+        }
+    }
+    Ok(status)
 }
 
 fn checkpoint_once(connection: &Connection) -> rusqlite::Result<(bool, i64, i64)> {

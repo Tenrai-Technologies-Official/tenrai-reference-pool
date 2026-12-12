@@ -304,14 +304,18 @@ async fn serve_open(
         known.block_rate = rates.work_blocks_per_second;
         known.cut_interval_ms = rates.target_cut_interval_millis;
     });
-    let hashers = Arc::new(Hashers::new(
+    let mut hashers = Hashers::new(
         pow::profile_for(network),
         chain_id,
         config.tenq_mode,
         config.verify_threads,
         config.tenq_prefetch,
         writer.process_lease()?,
-    ));
+    );
+    if let Some(directory) = &config.tenq_datasets {
+        hashers = hashers.with_node_datasets(directory.clone());
+    }
+    let hashers = Arc::new(hashers);
 
     let (heights, height) = watch::channel(info.finalized.height);
     let work = WorkSource::start(

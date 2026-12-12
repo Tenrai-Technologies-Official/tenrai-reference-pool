@@ -894,6 +894,7 @@ pub struct Hashers {
     threads: usize,
     prefetch: bool,
     free: fn() -> Option<u64>,
+    node_datasets: Option<std::path::PathBuf>,
     ready: Mutex<BTreeMap<u32, Arc<Hasher>>>,
     building: AsyncMutex<()>,
     lifetime: Arc<BuildLifetime>,
@@ -952,12 +953,19 @@ impl Hashers {
             threads: threads.max(1),
             prefetch,
             free: free_memory,
+            node_datasets: None,
             ready: Mutex::new(BTreeMap::new()),
             building: AsyncMutex::new(()),
             lifetime: Arc::new(BuildLifetime::new(owner)),
             reported: Mutex::new(BTreeSet::new()),
             retried: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Reuse verified datasets from the local node.
+    pub fn with_node_datasets(mut self, directory: std::path::PathBuf) -> Self {
+        self.node_datasets = Some(directory);
+        self
     }
 
     #[cfg(test)]
@@ -1002,6 +1010,7 @@ impl Hashers {
         threads: usize,
     ) -> Result<(Hasher, Option<Missing>)> {
         let (profile, chain, free) = (self.profile, self.chain, self.free);
+        let saved = self.node_datasets.clone();
         let started = Instant::now();
         let lease = self.lifetime.begin().await?;
         let lifetime = Arc::clone(&self.lifetime);
@@ -1026,7 +1035,8 @@ impl Hashers {
             let missing = match room(profile, spare, free()) {
                 Ok(()) => {
                     tracing::info!("building the TenQ dataset for epoch {epoch}");
-                    match hasher.add_dataset_until(threads, || lifetime.closed()) {
+                    match hasher.add_dataset_until(threads, saved.as_deref(), || lifetime.closed())
+                    {
                         Ok(true) => None,
                         Ok(false) => return None,
                         Err(missing) => Some(missing),
@@ -1104,8 +1114,14 @@ impl Hashers {
         };
         let left = epoch_start(next).saturating_sub(height);
         let near = left <= PREFETCH_HEIGHTS;
+        // Give the node the first three quarters of the prefetch window.
+        let awaits_node = self.node_datasets.as_deref().is_some_and(|directory| {
+            left.saturating_mul(4) > PREFETCH_HEIGHTS
+                && !Hasher::saved_by_node(directory, self.profile, next)
+        });
         if self.prefetch
             && near
+            && !awaits_node
             && self.get(next).is_none_or(|hasher| {
                 !current_lacks_dataset && self.lacks_dataset(&hasher) && self.retry_due(next)
             })
