@@ -395,15 +395,20 @@ pub fn worker_name(raw: &str) -> String {
     }
 }
 
-/// `x`, `d=65536` or `x,d=65536`: an optional fixed share difficulty after any password text.
+/// Read a fixed difficulty from the password suffix.
 pub fn requested_difficulty(password: &str) -> Option<u64> {
+    difficulty_suffix(password, "d=")
+}
+
+pub(super) fn requested_start_difficulty(password: &str) -> Option<u64> {
+    difficulty_suffix(password, "sd=")
+}
+
+fn difficulty_suffix(password: &str, prefix: &str) -> Option<u64> {
     let option = password.rsplit(',').next().unwrap_or(password);
-    let value = option.trim().strip_prefix("d=")?;
+    let value = option.trim().strip_prefix(prefix)?;
     let whole = value.split_once('.').map_or(value, |(whole, _)| whole);
-    whole
-        .parse::<u64>()
-        .ok()
-        .filter(|difficulty| *difficulty > 0)
+    whole.parse::<u64>().ok().filter(|value| *value > 0)
 }
 
 /// Miner text for logs and statistics: printable ASCII only.

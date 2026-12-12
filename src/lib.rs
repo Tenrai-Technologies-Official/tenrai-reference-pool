@@ -532,6 +532,9 @@ fn log_settings(hub: &Hub) {
         vardiff.min,
         vardiff.share_interval
     );
+    if vardiff.allow_above_network {
+        tracing::info!("share difficulty may exceed the block difficulty");
+    }
     let payouts = &config.payouts;
     if payouts.enabled {
         tracing::info!(

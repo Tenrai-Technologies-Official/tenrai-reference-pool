@@ -64,7 +64,7 @@ async fn a_cancelled_queued_acceptance_is_fenced_before_a_reconnect_can_read_abs
     assert_eq!(
         reader
             .read(
-                |c| c.query_row("SELECT COUNT(*) FROM accepted_work", [], |r| r
+                |c| c.query_row("SELECT COUNT(*) FROM accepted_receipts", [], |r| r
                     .get::<_, u64>(0))
             )
             .await
@@ -236,7 +236,7 @@ async fn only_committed_fresh_blocks_wake_their_outbox_slot() {
 
     control
         .execute_batch(
-            "CREATE TRIGGER fail_found_receipt BEFORE INSERT ON accepted_work
+            "CREATE TRIGGER fail_found_receipt BEFORE INSERT ON accepted_receipts
          BEGIN SELECT RAISE(ROLLBACK,'injected receipt rollback'); END;",
         )
         .unwrap();

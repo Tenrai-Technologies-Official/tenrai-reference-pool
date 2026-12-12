@@ -1,4 +1,7 @@
-use crate::config::VardiffSettings;
+use crate::{
+    config::{MAX_SHARE_DIFFICULTY, VardiffSettings},
+    pow::target::target_for,
+};
 use std::time::{Duration, Instant};
 
 /// A fixed difficulty above this share rate falls back to vardiff.
@@ -25,7 +28,7 @@ impl Vardiff {
     pub fn new(settings: VardiffSettings, now: Instant) -> Self {
         Self {
             difficulty: settings.start,
-            ceiling: u64::MAX,
+            ceiling: MAX_SHARE_DIFFICULTY,
             settings,
             fixed: false,
             since: now,
@@ -45,16 +48,32 @@ impl Vardiff {
 
     /// A miner-chosen difficulty within the configured bounds.
     pub fn fix(&mut self, requested: u64) {
-        let maximum = self.settings.max.unwrap_or(u64::MAX);
-        self.difficulty = requested.clamp(self.settings.min, maximum);
+        self.seed(requested);
         self.fixed = true;
+    }
+
+    pub fn seed(&mut self, requested: u64) {
+        let maximum = self.settings.max.unwrap_or(MAX_SHARE_DIFFICULTY);
+        self.difficulty = requested.clamp(self.settings.min, maximum);
     }
 
     /// Caps a share at `1 / shares_per_block` of a block, so PPLNS windows hold many shares.
     pub fn set_ceiling(&mut self, network_difficulty: u128) {
+        if self.settings.allow_above_network {
+            return;
+        }
         let part = network_difficulty / u128::from(self.settings.shares_per_block.max(1));
-        let network = u64::try_from(part).unwrap_or(u64::MAX).max(1);
+        let network = part.clamp(1, u128::from(MAX_SHARE_DIFFICULTY)) as u64;
         self.ceiling = self.settings.max.map_or(network, |max| max.min(network));
+    }
+
+    pub fn share_target(&self, block_target: [u8; 32]) -> [u8; 32] {
+        let target = target_for(u128::from(self.difficulty()));
+        if self.settings.allow_above_network {
+            target
+        } else {
+            target.max(block_target)
+        }
     }
 
     /// Counts a submitted share, checked or not, so a flood raises the difficulty quickly.
@@ -94,7 +113,11 @@ impl Vardiff {
             return false;
         }
         let step = f64::from(self.settings.max_step);
-        let maximum = self.settings.max.unwrap_or(u64::MAX).min(self.ceiling);
+        let maximum = self
+            .settings
+            .max
+            .unwrap_or(MAX_SHARE_DIFFICULTY)
+            .min(self.ceiling);
         let next = ((current * ratio.clamp(1.0 / step, step)).round() as u64)
             .clamp(self.settings.min, maximum.max(self.settings.min));
         self.restart(now);

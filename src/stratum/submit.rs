@@ -35,6 +35,7 @@ pub(super) struct Accepted {
     pub(super) job: Job,
     pub(super) header: [u8; HEADER_BYTES],
     pub(super) block: bool,
+    share: bool,
     pub(super) pending: Arc<WorkLease>,
 }
 
@@ -85,6 +86,7 @@ where
             header,
             block,
             pending,
+            ..
         } = accepted;
         let committing = match self.hub.writer.admit_claimed(request, pending) {
             Ok(committing) => committing,
@@ -127,6 +129,7 @@ where
             header,
             block,
             pending,
+            ..
         } = accepted;
         let committing = match self.hub.writer.admit_claimed(request, pending) {
             Ok(committing) => committing,
@@ -305,6 +308,12 @@ where
                 .window_work(template.network_difficulty()),
             fee_bps: self.hub.config.fees.bps(key.mode),
         });
+        // Above-network jobs submit every block hit. Weight those hits at the block rate.
+        let weight = found.as_ref().map_or(accepted.job.weight, |block| {
+            block
+                .network_difficulty
+                .min(u128::from(accepted.job.weight)) as u64
+        });
         AcceptedWork {
             fingerprint: domain_hash(b"TRAI_POOL_ACCEPTED_WORK_V1", &[&accepted.header]),
             header: accepted.header,
@@ -312,7 +321,7 @@ where
             window_end: template.registration_window_end,
             key: key.clone(),
             time: now_millis(),
-            weight: accepted.job.weight,
+            weight,
             lookback_millis: u64::try_from(self.hub.config.pplns.lookback.as_millis())
                 .unwrap_or(u64::MAX),
             source: None,
@@ -370,8 +379,14 @@ where
         pending: Arc<WorkLease>,
     ) -> (Result<Accepted, RejectReason>, bool) {
         let job_id = job.id;
-        let retargeted = self.vardiff.record(Instant::now(), job.weight);
+        let weight = job.weight;
+        let submitted_at = Instant::now();
         let verified = self.verify(job, nonce, pending).await;
+        let retargeted = if verified.as_ref().is_ok_and(|accepted| !accepted.share) {
+            false
+        } else {
+            self.vardiff.record(submitted_at, weight)
+        };
         match &verified {
             Ok(_) if self.hub.admission.bans_enabled() => {
                 self.judge.record(true);
@@ -421,7 +436,9 @@ where
             return Err(RejectReason::Malformed);
         };
         self.hub.budget.checked(took);
-        if !meets(&value, &job.share_target) {
+        let share = meets(&value, &job.share_target);
+        let block = meets(&value, &job.work.template.target);
+        if !share && !block {
             return Err(RejectReason::LowDifficulty);
         }
         self.refund_budget(shared);
@@ -429,11 +446,11 @@ where
             return Err(RejectReason::StaleJob);
         }
         self.proven = true;
-        let block = meets(&value, &job.work.template.target);
         Ok(Accepted {
             job,
             header,
             block,
+            share,
             pending,
         })
     }

@@ -1,7 +1,6 @@
 //! Transactional found-block payload migrations between hex and BLOB storage.
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior};
-use std::path::Path;
+use rusqlite::Connection;
 
 const COLUMNS: &str = "
   block_id INTEGER PRIMARY KEY,
@@ -34,7 +33,7 @@ pub(super) fn to_bytes(connection: &Connection) -> Result<()> {
 }
 
 /// Encodes bodies as lowercase hex for the previous schema.
-fn to_hex(connection: &Connection) -> Result<()> {
+pub(super) fn to_hex(connection: &Connection) -> Result<()> {
     rebuild(
         connection,
         HEX,
@@ -70,29 +69,6 @@ fn rebuild(connection: &Connection, body: &str, copy: &str, differing: &str) -> 
          ALTER TABLE found_payload_next RENAME TO found_payload;
          CREATE INDEX found_payload_retry ON found_payload(retry_at,block_id);",
     )?;
-    Ok(())
-}
-
-/// Restores the previous schema while no pool holds the database.
-pub fn downgrade_to_hex(path: &Path) -> Result<()> {
-    ensure!(
-        path.is_file(),
-        "there is no pool database at {}",
-        path.display()
-    );
-    let (path, _owner) = super::process_owner::ProcessOwner::acquire(path)?;
-    let mut connection = super::connect(&path, false)?;
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(
-        version == super::SCHEMA_VERSION,
-        "the database has schema version {version}; only version {} goes back to {}",
-        super::SCHEMA_VERSION,
-        super::PREVIOUS_SCHEMA_VERSION
-    );
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    to_hex(&transaction)?;
-    transaction.pragma_update(None, "user_version", super::PREVIOUS_SCHEMA_VERSION)?;
-    transaction.commit()?;
     Ok(())
 }
 

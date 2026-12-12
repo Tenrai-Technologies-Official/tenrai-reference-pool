@@ -3,7 +3,7 @@
 use crate::{
     chain::{Hash384, Network, domain_hash, parse_address},
     cli,
-    config::Config,
+    config::{Config, Mode},
     pow::{
         target::{meets, target_for},
         template::{HEADER_BYTES, block_id, preimage},
@@ -533,6 +533,10 @@ impl Client {
     }
 
     async fn login(&mut self, login: &str) -> Value {
+        self.login_with_password(login, "x").await
+    }
+
+    async fn login_with_password(&mut self, login: &str, password: &str) -> Value {
         let subscribed = self
             .call(
                 "mining.subscribe",
@@ -554,7 +558,9 @@ impl Client {
         );
         assert_eq!(subscribed["result"]["chain_id"], CHAIN.to_hex());
         self.prefix = hex::decode(subscribed["result"]["nonce_prefix"].as_str().unwrap()).unwrap();
-        let authorized = self.call("mining.authorize", json!([login, "x"])).await;
+        let authorized = self
+            .call("mining.authorize", json!([login, password]))
+            .await;
         assert_eq!(authorized["result"], true, "{authorized}");
         while self.job.is_none() {
             self.read().await;
@@ -686,6 +692,92 @@ fn block_proof(job: &Value, prefix: &[u8], start: u64) -> ([u8; 32], Hash384) {
         })
         .unwrap();
     (nonce, block_id(&header))
+}
+
+fn strict_target_proof(job: &Value, prefix: &[u8], block: bool) -> ([u8; 32], Hash384) {
+    let decode = |field: &str| hex::decode(job[field].as_str().unwrap()).unwrap();
+    let mut header: [u8; HEADER_BYTES] = decode("header").try_into().unwrap();
+    let target: [u8; 32] = decode("target").try_into().unwrap();
+    let share: [u8; 32] = decode("share_target").try_into().unwrap();
+    assert!(share < target);
+    let hasher = hasher();
+    for counter in 0..1_000 {
+        let nonce = nonce_for(prefix, counter);
+        header[248..280].copy_from_slice(&nonce);
+        let value = hasher.evaluate(&preimage(&header)).unwrap();
+        if meets(&value, &target) == block && !meets(&value, &share) {
+            return (nonce, block_id(&header));
+        }
+    }
+    panic!("no proof with the requested targets");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_block_only_hits_are_relayed_and_accounted_in_both_pool_modes() {
+    let rig = rig_with(&["--allow-share-difficulty-above-network".into()]).await;
+    let (stop, pool) = start(&rig.config);
+    for (mode, password) in [(Mode::Pplns, "x,sd=1000000"), (Mode::Solo, "d=1000000")] {
+        let listener = rig
+            .config
+            .listeners
+            .iter()
+            .find(|port| port.mode == mode)
+            .unwrap();
+        let mut miner = Client::connect(listener.address.port()).await;
+        miner
+            .login_with_password(&format!("{}.strict", address(8)), password)
+            .await;
+        let job = miner.job.clone().unwrap();
+        let (miss, _) = strict_target_proof(&job, &miner.prefix, false);
+        let refused = miner
+            .call(
+                "mining.submit",
+                json!(["strict", job["job_id"], hex::encode(miss)]),
+            )
+            .await;
+        assert_eq!(
+            refused["error"][0],
+            crate::stratum::protocol::RejectReason::LowDifficulty.code(),
+            "{refused}"
+        );
+        let (nonce, block) = strict_target_proof(&job, &miner.prefix, true);
+        let accepted = miner
+            .call(
+                "mining.submit",
+                json!(["strict", job["job_id"], hex::encode(nonce)]),
+            )
+            .await;
+        assert_eq!(accepted["result"], true, "{accepted}");
+        until("the block-only candidate", async || {
+            rig.node.candidates().contains(&block).then_some(())
+        })
+        .await;
+    }
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+    let db = crate::db::connect(&rig.database, true).unwrap();
+    let mut receipts = db
+        .prepare("SELECT mode,weight FROM accepted_receipts ORDER BY mode")
+        .unwrap();
+    let weights: Vec<(i64, u64)> = receipts
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected = NETWORK_DIFFICULTY as u64;
+    assert_eq!(
+        weights,
+        [
+            (Mode::Pplns.code(), expected),
+            (Mode::Solo.code(), expected)
+        ]
+    );
+    let window: (u64, u64) = db
+        .query_row("SELECT count(*),sum(weight) FROM shares", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(window, (1, expected));
 }
 
 struct Rig {

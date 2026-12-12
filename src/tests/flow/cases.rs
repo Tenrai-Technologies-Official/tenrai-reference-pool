@@ -80,7 +80,7 @@ async fn opted_in_idle_job_credits_only_two_nonce_distinct_blocks() {
     let connection = crate::db::connect(&rig.database, true).unwrap();
     let credited: (u64, u64) = connection
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM blocks),(SELECT COUNT(*) FROM accepted_work)",
+            "SELECT (SELECT COUNT(*) FROM blocks),(SELECT COUNT(*) FROM accepted_receipts)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -190,7 +190,7 @@ async fn check_idle_burst_standby(submit_second: bool, late: bool) {
     loop {
         let frame = client.read().await;
         if frame["id"] == first_id {
-            assert_eq!(frame["result"], true);
+            assert_eq!(frame["result"], true, "{frame}");
             break;
         }
         assert_ne!(frame["method"], "mining.standby");
@@ -228,7 +228,9 @@ async fn check_idle_burst_standby(submit_second: bool, late: bool) {
         assert!(!rig.node.candidates().contains(&second_block));
         let read = crate::db::connect(&rig.database, true).unwrap();
         let credits: u64 = read
-            .query_row("SELECT COUNT(*) FROM accepted_work", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM accepted_receipts", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(credits, 2);
         drop((client, read));
@@ -276,8 +278,10 @@ async fn check_idle_burst_standby(submit_second: bool, late: bool) {
     let before_commit = offer.as_ref().map(|_| started.elapsed());
     let read = crate::db::connect(&rig.database, true).unwrap();
     let count = |db: &rusqlite::Connection| -> u64 {
-        db.query_row("SELECT COUNT(*) FROM accepted_work", [], |row| row.get(0))
-            .unwrap()
+        db.query_row("SELECT COUNT(*) FROM accepted_receipts", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
     };
     assert_eq!(count(&read), 1);
     assert_eq!(rig.node.templates(), templates);
@@ -289,7 +293,7 @@ async fn check_idle_burst_standby(submit_second: bool, late: bool) {
     let successor = loop {
         let frame = client.read().await;
         if frame["id"] == second_id {
-            assert_eq!(frame["result"], true);
+            assert_eq!(frame["result"], true, "{frame}");
             second_acked = true;
         }
         if frame["method"] == "mining.notify" {
@@ -1084,7 +1088,7 @@ async fn failed_predecessor_commit_does_not_admit_standby() {
     let (first, first_block) = client.block_proof(&active, 0);
     let (second, second_block) = client.block_proof(&standby, 0);
     let connection = crate::db::connect(&rig.database, false).unwrap();
-    connection.execute_batch("CREATE TRIGGER test_failed_receipt BEFORE INSERT ON accepted_work BEGIN SELECT RAISE(ABORT, 'controlled predecessor commit failure'); END").unwrap();
+    connection.execute_batch("CREATE TRIGGER test_failed_receipt BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(ABORT, 'controlled predecessor commit failure'); END").unwrap();
     drop(connection);
     let lines = [(6001, active, first), (6002, standby.clone(), second)]
         .map(|(id, job, nonce)| json!({"id": id, "method":"mining.submit", "params":["rig", job["job_id"], hex::encode(nonce)]}).to_string() + "\n")
@@ -2419,7 +2423,7 @@ async fn a_committed_found_intent_survives_complete_pool_stop_and_reopen() {
     let block = client.mine_block(0).await;
     let stored = {
         let c = crate::db::connect(&rig.database, true).unwrap();
-        c.query_row("SELECT (SELECT COUNT(*) FROM shares),(SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM blocks),(SELECT COUNT(*) FROM found_payload)",[],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?))).unwrap()
+        c.query_row("SELECT (SELECT COUNT(*) FROM shares),(SELECT COUNT(*) FROM accepted_receipts),(SELECT COUNT(*) FROM blocks),(SELECT COUNT(*) FROM found_payload)",[],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?))).unwrap()
     };
     assert_eq!((stored.2, stored.3), (1, 1));
     assert!(!rig.node.candidates().contains(&block));
@@ -2457,7 +2461,7 @@ async fn a_committed_found_intent_survives_complete_pool_stop_and_reopen() {
         (state==(0,1)).then_some(())
     }).await;
     let c = crate::db::connect(&rig.database, true).unwrap();
-    let restored:(u64,u64,u64)=c.query_row("SELECT (SELECT COUNT(*) FROM shares),(SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM blocks)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    let restored:(u64,u64,u64)=c.query_row("SELECT (SELECT COUNT(*) FROM shares),(SELECT COUNT(*) FROM accepted_receipts),(SELECT COUNT(*) FROM blocks)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(
         restored,
         (stored.0, stored.1, 1),
@@ -2548,7 +2552,7 @@ async fn reconnect_during_a_real_verified_share_commit_never_reports_a_false_rej
         .await;
     assert_eq!(answer["result"], true);
     let c = crate::db::connect(&rig.database, true).unwrap();
-    let amounts:(u64,u64,u64)=c.query_row("SELECT (SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM shares),(SELECT SUM(accepted) FROM workers)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    let amounts:(u64,u64,u64)=c.query_row("SELECT (SELECT COUNT(*) FROM accepted_receipts),(SELECT COUNT(*) FROM shares),(SELECT SUM(accepted) FROM workers)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(amounts, (1, 1, 1));
     drop(c);
     drop(retry);

@@ -52,7 +52,7 @@ async fn a_preverified_duplicate_queued_behind_receipt_gc_cannot_become_fresh_in
     );
     assert_eq!(closed(&reader).await, 101);
     let counts=reader.read(|connection|connection.query_row(
-        "SELECT (SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM shares),(SELECT COUNT(*) FROM miners),(SELECT COUNT(*) FROM workers)",
+        "SELECT (SELECT COUNT(*) FROM accepted_receipts),(SELECT COUNT(*) FROM shares),(SELECT COUNT(*) FROM miners),(SELECT COUNT(*) FROM workers)",
         [],|row|Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,u64>(2)?,row.get::<_,u64>(3)?)))).await.unwrap();
     assert_eq!(
         counts,
@@ -153,7 +153,7 @@ async fn a_failed_real_retirement_rolls_back_the_floor_and_deletions_in_the_same
     let injection = db::connect(&path, false).unwrap();
     injection
         .execute_batch(
-            "CREATE TRIGGER fail_retirement BEFORE DELETE ON accepted_work
+            "CREATE TRIGGER fail_retirement BEFORE DELETE ON accepted_receipts
         BEGIN SELECT RAISE(ABORT,'injected receipt retirement failure'); END;",
         )
         .unwrap();
@@ -175,7 +175,7 @@ async fn a_failed_real_retirement_rolls_back_the_floor_and_deletions_in_the_same
     let counts = reader
         .read(|connection| {
             connection.query_row(
-                "SELECT (SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM shares)",
+                "SELECT (SELECT COUNT(*) FROM accepted_receipts),(SELECT COUNT(*) FROM shares)",
                 [],
                 |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
             )

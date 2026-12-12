@@ -256,6 +256,36 @@ fn cleanup_v2(rig: &Rig, dir: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v2_block_only_hit_is_relayed_with_the_negotiated_share_target() {
+    let (mut rig, v2_port, roots, dir) = rig_v2().await;
+    rig.config.vardiff.allow_above_network = true;
+    rig.config.vardiff.start = 1_000_000;
+    let (stop, pool) = start(&rig.config);
+    let mut miner = V2Miner::connect(v2_port, roots).await;
+    miner.login(&format!("{}.strict", address(9))).await;
+    let job = miner.job.clone().unwrap();
+    let (nonce, block) =
+        strict_target_proof(&serde_json::to_value(&job).unwrap(), &miner.prefix, true);
+    miner
+        .wire
+        .send(ClientMessage::Submit {
+            id: json!(3),
+            job_id: job.job_id,
+            nonce: hex::encode(nonce),
+        })
+        .await
+        .unwrap();
+    assert_eq!(miner.answer(3).await, Ok(json!(true)));
+    until("the V2 block-only candidate", async || {
+        rig.node.candidates().contains(&block).then_some(())
+    })
+    .await;
+    stop.send(()).unwrap();
+    pool.await.unwrap().unwrap();
+    cleanup_v2(&rig, &dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_prepares_the_next_job_and_accepts_both_blocks_in_order() {
     let (rig, v2_port, roots, dir) = rig_v2().await;
     let (stop, pool) = start(&rig.config);

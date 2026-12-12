@@ -84,7 +84,7 @@ async fn until_in_flight(rig: &Rig, count: u64) {
 
 fn durable(read: &rusqlite::Connection, nonce: &[u8; 32]) -> bool {
     read.query_row(
-        "SELECT EXISTS(SELECT 1 FROM accepted_work WHERE nonce=?1)",
+        "SELECT EXISTS(SELECT 1 FROM accepted_receipts WHERE nonce=?1)",
         [nonce.as_slice()],
         |row| row.get(0),
     )
@@ -93,7 +93,7 @@ fn durable(read: &rusqlite::Connection, nonce: &[u8; 32]) -> bool {
 
 fn durable_order(read: &rusqlite::Connection) -> Vec<[u8; 32]> {
     let mut statement = read
-        .prepare("SELECT nonce FROM accepted_work ORDER BY id")
+        .prepare("SELECT nonce FROM accepted_receipts ORDER BY id")
         .unwrap();
     statement
         .query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -210,7 +210,7 @@ async fn a_failed_commit_answers_no_queued_share_and_closes_as_before() {
     let fault = crate::db::connect(&rig.database, false).unwrap();
     fault
         .execute_batch(
-            "CREATE TRIGGER test_failed_share BEFORE INSERT ON accepted_work \
+            "CREATE TRIGGER test_failed_share BEFORE INSERT ON accepted_receipts \
              BEGIN SELECT RAISE(ABORT, 'controlled share commit failure'); END",
         )
         .unwrap();
@@ -224,8 +224,10 @@ async fn a_failed_commit_answers_no_queued_share_and_closes_as_before() {
         "an unknown outcome is never answered: {line:?}"
     );
     let count = |c: &rusqlite::Connection| -> u64 {
-        c.query_row("SELECT COUNT(*) FROM accepted_work", [], |row| row.get(0))
-            .unwrap()
+        c.query_row("SELECT COUNT(*) FROM accepted_receipts", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
     };
     assert_eq!(count(&fault), 0);
 
@@ -354,7 +356,7 @@ async fn a_pool_killed_with_queued_shares_loses_no_answered_share() {
     }
     let counted: (u64, u64) = read
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM shares)",
+            "SELECT (SELECT COUNT(*) FROM accepted_receipts),(SELECT COUNT(*) FROM shares)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

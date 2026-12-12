@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     chain::domain_hash,
     db::{put_setting, setting},
-    pow::template::block_id,
+    pow::template::{block_id, receipt_anchor},
     pplns::encode_split,
 };
 
@@ -23,18 +23,22 @@ pub(in crate::db) fn apply_bounded(
         domain_hash(b"TRAI_POOL_ACCEPTED_WORK_V1", &[&request.header]) == request.fingerprint,
         "accepted-work fingerprint differs from its canonical proof"
     );
-    if let Some(receipt) = super::receipt(transaction, request.fingerprint)? {
+    let anchor = receipt_anchor(&request.header);
+    if let Some(receipt) = super::receipt(transaction, anchor, request.fingerprint)? {
         return Ok(receipt);
     }
     ensure!(
         request.window_end > 0 && request.window_end <= i64::MAX as u64,
         "invalid accepted work window"
     );
-    // Retirement can commit while verification is in flight.
-    // Replay existing receipts, then enforce the durable registration floor.
+    // A queued proof may finish after its window closes.
     ensure!(
         request.window_end >= super::closed_windows_before(transaction)?,
         "the accepted-work registration window is durably closed"
+    );
+    ensure!(
+        !super::older_replay_holds(transaction, request.job_id, &request.header[248..280])?,
+        "an older accepted-work receipt holds this job and nonce"
     );
     ensure!(
         request.weight > 0 && request.weight <= i64::MAX as u64,
@@ -75,16 +79,13 @@ pub(in crate::db) fn apply_bounded(
         );
     }
     let worker = super::worker(transaction, miner, &request.key.name, at)?;
-    let accepted: u64 = transaction
-        .prepare_cached("SELECT accepted FROM workers WHERE id=?1")?
-        .query_row([worker], |row| row.get(0))?;
-    let accepted = accepted
-        .checked_add(1)
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(|| anyhow!("worker accepted counter exhausted"))?;
-    transaction
-        .prepare_cached("UPDATE workers SET accepted=?2,last_seen=MAX(last_seen,?3) WHERE id=?1")?
-        .execute(params![worker, accepted, i64::try_from(at)?])?;
+    let updated = transaction
+        .prepare_cached(
+            "UPDATE workers SET accepted=accepted+1,last_seen=MAX(last_seen,?2)
+             WHERE id=?1 AND typeof(accepted)='integer' AND accepted>=0 AND accepted<?3",
+        )?
+        .execute(params![worker, i64::try_from(at)?, i64::MAX])?;
+    ensure!(updated == 1, "invalid or exhausted worker accepted counter");
     if active.is_none_or(|seen| seen.saturating_add(SEEN_STEP_MILLIS) <= at) {
         transaction
             .prepare_cached(
@@ -206,8 +207,8 @@ pub(in crate::db) fn apply_bounded(
         .transpose()?;
     transaction
         .prepare_cached(
-            "INSERT INTO accepted_work(fingerprint,id,time,miner_id,worker_id,mode,weight,window_end,block_id,job_id,nonce)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO accepted_receipts(fingerprint,id,time,miner_id,worker_id,mode,weight,window_end,block_id,job_id,nonce,anchor)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         )?
         .execute(params![
             request.fingerprint.0.as_slice(),
@@ -220,7 +221,8 @@ pub(in crate::db) fn apply_bounded(
             i64::try_from(request.window_end)?,
             found.as_ref().map(|block| block.id),
             request.job_id.0.as_slice(),
-            &request.header[248..280]
+            &request.header[248..280],
+            anchor.as_slice(),
         ])?;
     put_setting(transaction, "accepted_work_sequence", &id.to_string())?;
     put_setting(transaction, "accepted_work_time", &at.to_string())?;

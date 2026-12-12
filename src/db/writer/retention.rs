@@ -14,15 +14,19 @@ pub(super) fn block_candidates(
     let (query, bound) = match rule {
         BlockTrim::Age(before) => (
             "SELECT id,hash FROM blocks WHERE found_at < ?1 AND status >= 2
-             AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id) LIMIT ?2",
+             AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id)
+             AND NOT EXISTS(SELECT 1 FROM accepted_receipts r WHERE r.block_id=blocks.id) LIMIT ?2",
             before,
         ),
         // Blocks newer than the oldest receipt still have theirs, so the scan starts below it.
         BlockTrim::Count(keep) => (
             "SELECT id,hash FROM blocks INDEXED BY blocks_found
-             WHERE found_at < (SELECT COALESCE(MIN(time), 9223372036854775807) FROM accepted_work)
+             WHERE found_at < (SELECT COALESCE(MIN(oldest), 9223372036854775807) FROM (
+                SELECT MIN(time) AS oldest FROM accepted_work
+                UNION ALL SELECT MIN(time) FROM accepted_receipts))
              AND status >= 2
              AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id)
+             AND NOT EXISTS(SELECT 1 FROM accepted_receipts r WHERE r.block_id=blocks.id)
              AND id < (SELECT id FROM blocks WHERE status >= 2 ORDER BY id DESC LIMIT 1 OFFSET ?1)
              LIMIT ?2",
             keep.saturating_sub(1),
@@ -47,7 +51,8 @@ pub(super) fn delete_blocks(
     );
     let mut statement = transaction.prepare_cached(
         "DELETE FROM blocks WHERE id=?1 AND hash=?2 AND status>=2
-         AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id)",
+         AND NOT EXISTS(SELECT 1 FROM accepted_work a WHERE a.block_id=blocks.id)
+         AND NOT EXISTS(SELECT 1 FROM accepted_receipts r WHERE r.block_id=blocks.id)",
     )?;
     let mut removed = 0;
     for (id, hash) in candidates {
@@ -91,15 +96,18 @@ pub(super) fn prune(
     // Publish closure in the same transaction as receipt deletion. Async verification or
     // a preverified writer queue item must not resurrect a just-forgotten canonical proof.
     super::super::accepted::close_windows_before(transaction, height)?;
-    more |= transaction.execute(
+    for sql in [
         "DELETE FROM accepted_work WHERE fingerprint IN (SELECT fingerprint FROM accepted_work
          WHERE time<?1 AND window_end<?2 LIMIT ?3)",
-        params![
+        "DELETE FROM accepted_receipts WHERE (anchor,fingerprint) IN (
+         SELECT anchor,fingerprint FROM accepted_receipts WHERE time<?1 AND window_end<?2 LIMIT ?3)",
+    ] {
+        more |= transaction.prepare_cached(sql)?.execute(params![
             int(receipts.into()),
             int(height.into()),
             HISTORY_ROWS as i64
-        ],
-    )? == HISTORY_ROWS;
+        ])? == HISTORY_ROWS;
+    }
     Ok(more)
 }
 
@@ -275,6 +283,141 @@ mod tests {
                 )
                 .unwrap(),
             "1,2"
+        );
+    }
+
+    fn receipts(
+        connection: &Connection,
+        table: &str,
+        from: i64,
+        to: i64,
+        time: i64,
+        window_end: i64,
+    ) {
+        let columns = if table == "accepted_receipts" {
+            "anchor,fingerprint,job_id,nonce,id,time,miner_id,worker_id,mode,weight,window_end"
+        } else {
+            "fingerprint,job_id,nonce,id,time,miner_id,worker_id,mode,weight,window_end"
+        };
+        let anchor = if table == "accepted_receipts" {
+            "zeroblob(8),"
+        } else {
+            ""
+        };
+        connection
+            .execute(
+                &format!(
+                    "WITH RECURSIVE seq(id) AS (SELECT ?1 UNION ALL SELECT id+1 FROM seq WHERE id<?2)
+                     INSERT INTO {table}({columns})
+                     SELECT {anchor}CAST(printf('%048d',id) AS BLOB),CAST(printf('%048d',id) AS BLOB),
+                            zeroblob(32),id,?3,1,1,0,42,?4 FROM seq"
+                ),
+                params![from, to, time, window_end],
+            )
+            .unwrap();
+    }
+
+    fn counts(connection: &Connection) -> (u64, u64) {
+        connection
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM accepted_work),(SELECT COUNT(*) FROM accepted_receipts)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn receipts_of_both_tables_retire_in_bounded_steps_only_after_their_window_closed() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::db::SCHEMA).unwrap();
+        let rows = HISTORY_ROWS as i64;
+        receipts(&connection, "accepted_work", 1, rows + 1, 500, 9);
+        receipts(
+            &connection,
+            "accepted_receipts",
+            rows + 2,
+            2 * rows + 2,
+            500,
+            9,
+        );
+        receipts(
+            &connection,
+            "accepted_receipts",
+            2 * rows + 3,
+            2 * rows + 3,
+            500,
+            10,
+        );
+        receipts(
+            &connection,
+            "accepted_receipts",
+            2 * rows + 4,
+            2 * rows + 4,
+            2_000,
+            9,
+        );
+        let transaction = connection.transaction().unwrap();
+        assert!(prune(&transaction, 0, 0, 0, 0, 1_000, 10).unwrap());
+        transaction.commit().unwrap();
+        assert_eq!(counts(&connection), (1, 3));
+        let transaction = connection.transaction().unwrap();
+        assert!(!prune(&transaction, 0, 0, 0, 0, 1_000, 10).unwrap());
+        transaction.commit().unwrap();
+        assert_eq!(
+            counts(&connection),
+            (0, 2),
+            "an open window and a recent receipt stay"
+        );
+        assert_eq!(
+            crate::db::accepted::closed_windows_before(&connection).unwrap(),
+            10
+        );
+    }
+
+    #[test]
+    fn a_block_with_a_receipt_in_either_table_is_never_trimmed() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::db::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,
+                 found_at,network_difficulty,round_work,fee_bps)
+                 VALUES (1,printf('%096x',1),0,2,1,1,1,10,1,10,10,0),
+                        (2,printf('%096x',2),0,2,1,1,1,10,1,10,10,0),
+                        (3,printf('%096x',3),0,2,1,1,1,10,1,10,10,0),
+                        (4,printf('%096x',4),0,2,1,1,1,10,9,10,10,0);
+                 INSERT INTO accepted_work(job_id,nonce,fingerprint,id,time,miner_id,worker_id,
+                    mode,weight,window_end,block_id)
+                 VALUES(zeroblob(48),zeroblob(32),zeroblob(48),1,5,1,1,0,1,10,1);
+                 INSERT INTO accepted_receipts(anchor,fingerprint,job_id,nonce,id,time,miner_id,
+                    worker_id,mode,weight,window_end,block_id)
+                 VALUES(zeroblob(8),zeroblob(48),zeroblob(48),zeroblob(32),2,3,1,1,0,1,10,2);",
+            )
+            .unwrap();
+        let ids = |candidates: Vec<(i64, String)>| {
+            candidates.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(block_candidates(&connection, BlockTrim::Age(10)).unwrap()),
+            [3, 4]
+        );
+        assert_eq!(
+            ids(block_candidates(&connection, BlockTrim::Count(1)).unwrap()),
+            [3],
+            "blocks found after the oldest receipt of either table keep theirs"
+        );
+        let candidates = [1, 2, 3].map(|id| (id, format!("{id:096x}")));
+        let transaction = connection.transaction().unwrap();
+        let mut removed = Vec::new();
+        assert_eq!(
+            delete_blocks(&transaction, &candidates, &mut removed).unwrap(),
+            1
+        );
+        transaction.commit().unwrap();
+        assert_eq!(
+            removed,
+            [Hash384::from_hex(&format!("{:096x}", 3)).unwrap()]
         );
     }
 }

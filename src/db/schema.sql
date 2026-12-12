@@ -193,6 +193,26 @@ CREATE INDEX IF NOT EXISTS blocks_open_id ON blocks(id) WHERE status < 2;
 
 CREATE INDEX IF NOT EXISTS accepted_work_block ON accepted_work(block_id) WHERE block_id IS NOT NULL;
 
+-- Group receipts from the same cut by work reference prefix.
+CREATE TABLE IF NOT EXISTS accepted_receipts (
+  anchor BLOB NOT NULL CHECK(typeof(anchor)='blob' AND length(anchor)=8),
+  fingerprint BLOB NOT NULL CHECK(typeof(fingerprint)='blob' AND length(fingerprint)=48),
+  job_id BLOB NOT NULL CHECK(typeof(job_id)='blob' AND length(job_id)=48),
+  nonce BLOB NOT NULL CHECK(typeof(nonce)='blob' AND length(nonce)=32),
+  id INTEGER NOT NULL UNIQUE CHECK(typeof(id)='integer' AND id>0),
+  time INTEGER NOT NULL CHECK(typeof(time)='integer' AND time>=0),
+  miner_id INTEGER NOT NULL CHECK(miner_id>0),
+  worker_id INTEGER NOT NULL CHECK(typeof(worker_id)='integer' AND worker_id BETWEEN 1 AND 9007199254740991),
+  mode INTEGER NOT NULL CHECK(mode IN (0,1)),
+  weight INTEGER NOT NULL CHECK(typeof(weight)='integer' AND weight>0),
+  window_end INTEGER NOT NULL CHECK(typeof(window_end)='integer' AND window_end>0),
+  block_id INTEGER,
+  PRIMARY KEY(anchor,fingerprint)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS accepted_receipts_retirement ON accepted_receipts(time,window_end);
+CREATE UNIQUE INDEX IF NOT EXISTS accepted_receipts_replay ON accepted_receipts(job_id,nonce);
+CREATE INDEX IF NOT EXISTS accepted_receipts_block ON accepted_receipts(block_id) WHERE block_id IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS blocks_submission ON blocks(window_end,id) WHERE status < 2;
 
 CREATE INDEX IF NOT EXISTS found_payload_retry ON found_payload(retry_at,block_id);

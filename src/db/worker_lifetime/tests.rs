@@ -64,10 +64,14 @@ fn per_miner_saturation_refuses_only_new_names_without_dropping_known_shares() {
     assert!(receipt.fresh);
     assert_eq!(receipt.worker, 1);
     assert_eq!(
-        accepted::receipt(&connection, request(1, Mode::Pplns, "owner").fingerprint)
-            .unwrap()
-            .unwrap()
-            .id,
+        accepted::receipt(
+            &connection,
+            crate::pow::template::receipt_anchor(&request(1, Mode::Pplns, "owner").header),
+            request(1, Mode::Pplns, "owner").fingerprint
+        )
+        .unwrap()
+        .unwrap()
+        .id,
         receipt.id
     );
     assert_eq!(
@@ -181,6 +185,38 @@ fn an_alias_seen_at_the_oldest_share_or_receipt_waits_until_those_are_gone() {
 }
 
 #[test]
+fn an_alias_seen_at_the_oldest_receipt_of_either_table_waits_until_it_is_gone() {
+    let mut connection = memory();
+    for id in 1..=3 {
+        assert_eq!(add(&mut connection, 1, &format!("rig{id}"), 5), id);
+    }
+    connection.execute_batch(
+        "INSERT INTO accepted_receipts(anchor,fingerprint,job_id,nonce,id,time,miner_id,worker_id,mode,weight,window_end)
+         VALUES(zeroblob(8),zeroblob(48),zeroblob(48),zeroblob(32),1,5,1,2,1,100,10);",
+    ).unwrap();
+    assert!(!prune(&mut connection, 10));
+    assert_eq!(
+        count(&connection),
+        3,
+        "a solo receipt has no share to cover it"
+    );
+    connection
+        .execute_batch(
+            "INSERT INTO accepted_work(job_id,nonce,fingerprint,id,time,miner_id,worker_id,mode,weight,window_end)
+             VALUES(zeroblob(48),zeroblob(32),zeroblob(48),2,5,1,2,0,100,10);
+             DELETE FROM accepted_receipts;",
+        )
+        .unwrap();
+    assert!(!prune(&mut connection, 10));
+    assert_eq!(count(&connection), 3, "the older table still covers them");
+    connection
+        .execute_batch("DELETE FROM accepted_work")
+        .unwrap();
+    assert!(!prune(&mut connection, 10));
+    assert_eq!(count(&connection), 0);
+}
+
+#[test]
 fn alias_retirement_reads_the_oldest_share_and_receipt_through_their_time_indexes() {
     let connection = memory();
     let plan = connection
@@ -191,11 +227,18 @@ fn alias_retirement_reads_the_oldest_share_and_receipt_through_their_time_indexe
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
         .join("\n");
-    for index in ["shares_time", "accepted_work_retirement", "blocks_worker"] {
+    for index in [
+        "shares_time",
+        "accepted_work_retirement",
+        "accepted_receipts_retirement",
+        "blocks_worker",
+    ] {
         assert!(plan.contains(index), "{plan}");
     }
     assert!(
-        !plan.contains("SCAN shares") && !plan.contains("SCAN accepted_work"),
+        !plan.contains("SCAN shares")
+            && !plan.contains("SCAN accepted_work")
+            && !plan.contains("SCAN accepted_receipts"),
         "{plan}"
     );
 }

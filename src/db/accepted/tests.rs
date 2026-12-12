@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     chain::domain_hash,
     db::{self, Op},
+    pow::template::receipt_anchor,
     stats::WorkerKey,
     test_support::temp_path,
 };
@@ -133,12 +134,34 @@ fn checked_identifiers_fail_before_creating_a_partial_share_or_registry_entry() 
         assert!(apply(&tx, request(1, Mode::Pplns, "overflow")).is_err());
     }
     let n: u64 = c
-        .query_row("SELECT COUNT(*) FROM accepted_work", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM accepted_receipts", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
     let tx = c.transaction().unwrap();
     assert!(apply(&tx, request(1, Mode::Pplns, "maximum")).is_ok());
     tx.commit().unwrap();
+}
+
+#[test]
+fn an_exhausted_worker_counter_never_records_a_share() {
+    let mut c = memory();
+    let tx = c.transaction().unwrap();
+    apply(&tx, request(1, Mode::Pplns, "owner")).unwrap();
+    tx.commit().unwrap();
+    c.execute("UPDATE workers SET accepted=?1", [i64::MAX])
+        .unwrap();
+    let tx = c.transaction().unwrap();
+    assert!(apply(&tx, request(2, Mode::Pplns, "owner")).is_err());
+    tx.commit().unwrap();
+    let totals: (i64, i64, i64) = c
+        .query_row(
+            "SELECT accepted, (SELECT count(*) FROM shares),
+         (SELECT count(*) FROM accepted_receipts) FROM workers",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (i64::MAX, 1, 1));
 }
 
 #[test]
@@ -493,6 +516,7 @@ fn a_failed_found_intent_rolls_back_share_metadata_source_and_sequence() {
         "blocks",
         "found_payload",
         "accepted_work",
+        "accepted_receipts",
         "settings",
     ] {
         let count: u64 = c
@@ -570,10 +594,11 @@ async fn full_ack_survives_real_close_reopen_and_sequence_survives_receipt_pruni
     found(&mut work);
     let receipt = writer.accept(work).await.unwrap();
     assert!(receipt.fresh);
-    let fingerprint = request(1, Mode::Solo, "other").fingerprint;
+    let other = request(1, Mode::Solo, "other");
+    let (anchor, fingerprint) = (receipt_anchor(&other.header), other.fingerprint);
     assert!(
         reader
-            .read(move |c| Ok(super::receipt(c, fingerprint).unwrap().is_some()))
+            .read(move |c| Ok(super::receipt(c, anchor, fingerprint).unwrap().is_some()))
             .await
             .unwrap()
     );
@@ -699,6 +724,7 @@ async fn a_found_block_on_the_genesis_anchor_commits_before_its_receipt_and_surv
 }
 
 mod retirement_race;
+mod two_tables;
 
 fn open_blocks(connection: &rusqlite::Connection, from: u64, count: u64, status: i64) {
     let mut insert = connection

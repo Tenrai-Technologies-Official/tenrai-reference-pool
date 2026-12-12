@@ -3,7 +3,7 @@ use super::{
     jobs::{Job, JobBook},
     protocol::{
         ClientMessage, JobNotice, MAX_STANDBY_WINDOW, Protocol, RejectReason, ServerMessage,
-        SubscribeResult, printable, requested_difficulty, split_login,
+        SubscribeResult, printable, requested_difficulty, requested_start_difficulty, split_login,
     },
     vardiff::Vardiff,
     wire::{Inbound, Wire},
@@ -13,7 +13,7 @@ use crate::{
     chain::{Hash384, domain_hash, fresh_extranonce, parse_address},
     config::Mode,
     hub::Hub,
-    pow::target::{difficulty_of, target_for},
+    pow::target::difficulty_of,
     rate::TokenBucket,
     stats::WorkerKey,
     work::{FillerUpdates, TEMPLATE_LEASE, Work},
@@ -51,6 +51,13 @@ const MESSAGE_BURST: u32 = 200;
 const JOB_DOMAIN: &[u8] = b"TRAI_POOL_JOB_V1";
 
 type PendingWork = (oneshot::Receiver<Result<Arc<Work>, String>>, TokioInstant);
+
+/// Order job IDs by issue time for the receipt index.
+fn timed_job_id(digest: Hash384, millis: u64) -> Hash384 {
+    let mut id = digest.0;
+    id[..8].copy_from_slice(&millis.to_be_bytes());
+    Hash384(id)
+}
 
 pub(super) struct Session<'a, S> {
     wire: Wire<S>,
@@ -426,6 +433,8 @@ where
         }
         if let Some(difficulty) = requested_difficulty(password) {
             self.vardiff.fix(difficulty);
+        } else if let Some(difficulty) = requested_start_difficulty(password) {
+            self.vardiff.seed(difficulty);
         }
         let key = WorkerKey {
             address: address.to_owned(),
@@ -580,7 +589,7 @@ where
         self.standby.track(work);
         let template = &work.template;
         self.vardiff.set_ceiling(template.network_difficulty());
-        let share_target = target_for(u128::from(self.vardiff.difficulty())).max(template.target);
+        let share_target = self.vardiff.share_target(template.target);
         let (job, mut notice) = self.make_job(work, share_target);
         if active && self.try_grant_empty_burst(&job) {
             notice.block_quota = Some(2);
@@ -598,7 +607,10 @@ where
         let header = template.header(&extranonce, &[0; 32]);
         let issue = self.jobs.next_issue().to_be_bytes();
         let header_id = crate::pow::template::block_id(&header);
-        let id = domain_hash(JOB_DOMAIN, &[&template.id.0, &header_id.0, &issue]);
+        let id = timed_job_id(
+            domain_hash(JOB_DOMAIN, &[&template.id.0, &header_id.0, &issue]),
+            crate::db::now_millis(),
+        );
         let weight = u64::try_from(difficulty_of(&share_target)).unwrap_or(u64::MAX);
         let notice = JobNotice {
             job_id: id.to_hex(),
@@ -755,5 +767,19 @@ async fn next_work(pending: &mut Option<PendingWork>) -> Result<Arc<Work>, Strin
             Err(_) => Err("no work from the node in time".into()),
         },
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_id_leads_with_its_issue_time_and_keeps_the_rest_of_its_digest() {
+        let digest = domain_hash(JOB_DOMAIN, &[b"template"]);
+        let (early, late) = (timed_job_id(digest, 1_000), timed_job_id(digest, 1_001));
+        assert_eq!(early.0[..8], 1_000_u64.to_be_bytes());
+        assert_eq!(early.0[8..], digest.0[8..]);
+        assert!(early < late);
     }
 }

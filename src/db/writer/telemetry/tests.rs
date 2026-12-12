@@ -201,7 +201,7 @@ async fn a_stalled_physical_writer_drops_only_excess_diagnostics_and_keeps_cance
     assert_eq!(
         reader
             .read(
-                |c| c.query_row("SELECT COUNT(*) FROM accepted_work", [], |r| r
+                |c| c.query_row("SELECT COUNT(*) FROM accepted_receipts", [], |r| r
                     .get::<_, u64>(0))
             )
             .await

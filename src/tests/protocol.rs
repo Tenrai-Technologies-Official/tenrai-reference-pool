@@ -104,6 +104,14 @@ fn a_fixed_difficulty_comes_from_the_password() {
 }
 
 #[test]
+fn a_starting_difficulty_uses_its_own_suffix() {
+    assert_eq!(requested_start_difficulty("x,sd=65536"), Some(65_536));
+    assert_eq!(requested_start_difficulty("d=512"), None);
+    assert_eq!(requested_start_difficulty("sd=0"), None);
+    assert_eq!(requested_difficulty("sd=512"), None);
+}
+
+#[test]
 fn miner_text_keeps_printable_ascii_only() {
     assert_eq!(printable("rig\u{202e}1\n", 64), "rig1");
     assert_eq!(printable("abcdef", 3), "abc");

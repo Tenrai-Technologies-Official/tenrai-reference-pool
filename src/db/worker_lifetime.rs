@@ -10,6 +10,7 @@ const MAX_MINER_ALIASES: u64 = 1_024;
 const RETIRE_UNREFERENCED: &str = "DELETE FROM workers WHERE id=?1 AND last_seen<?2
      AND last_seen<COALESCE((SELECT MIN(time) FROM shares),9223372036854775807)
      AND last_seen<COALESCE((SELECT MIN(time) FROM accepted_work),9223372036854775807)
+     AND last_seen<COALESCE((SELECT MIN(time) FROM accepted_receipts),9223372036854775807)
      AND NOT EXISTS(SELECT 1 FROM blocks WHERE worker_id=?1)";
 
 #[derive(Clone, Copy)]

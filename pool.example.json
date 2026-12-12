@@ -12,6 +12,8 @@
   "start-difficulty": 1048576,
   "min-difficulty": 1024,
   "share-interval": 20,
+  "shares-per-block": 16,
+  "allow-share-difficulty-above-network": false,
   "pplns-window": "2",
   "pplns-lookback": 60,
   "pplns-fee": "2.5",

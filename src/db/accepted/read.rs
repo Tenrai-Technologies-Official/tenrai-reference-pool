@@ -272,25 +272,27 @@ pub fn replay(
     nonce: [u8; 32],
     address: &str,
 ) -> rusqlite::Result<Option<AcceptedReceipt>> {
-    let fingerprint: Option<Vec<u8>> = connection
-        .query_row(
-            "SELECT a.fingerprint FROM accepted_work a JOIN miners m ON m.id=a.miner_id
+    let mut row = None;
+    for query in [
+        "SELECT a.id,a.time,a.miner_id,a.worker_id,a.mode,a.weight,a.block_id
+         FROM accepted_receipts a JOIN miners m ON m.id=a.miner_id
          WHERE a.job_id=?1 AND a.nonce=?2 AND m.address=?3 LIMIT 1",
-            params![job.0.as_slice(), nonce.as_slice(), address],
-            |row| row.get(0),
-        )
-        .optional()?;
-    fingerprint
-        .map(|bytes| {
-            let hash = Hash384(
-                bytes
-                    .try_into()
-                    .map_err(|_| invalid("invalid accepted proof fingerprint"))?,
-            );
-            super::receipt(connection, hash)
-                .map_err(|e| invalid(e.to_string()))?
-                .ok_or_else(|| invalid("missing accepted-work receipt"))
-        })
+        "SELECT a.id,a.time,a.miner_id,a.worker_id,a.mode,a.weight,a.block_id
+         FROM accepted_work a JOIN miners m ON m.id=a.miner_id
+         WHERE a.job_id=?1 AND a.nonce=?2 AND m.address=?3 LIMIT 1",
+    ] {
+        row = connection
+            .prepare_cached(query)?
+            .query_row(
+                params![job.0.as_slice(), nonce.as_slice(), address],
+                super::accepted_row,
+            )
+            .optional()?;
+        if row.is_some() {
+            break;
+        }
+    }
+    row.map(|row| super::committed(connection, row).map_err(|e| invalid(e.to_string())))
         .transpose()
 }
 

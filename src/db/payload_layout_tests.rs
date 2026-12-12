@@ -1,5 +1,7 @@
 use super::*;
+use crate::db::downgrade;
 use crate::test_support::temp_path;
+use rusqlite::TransactionBehavior;
 
 /// A database in the schema 5 layout, as a pool before this change left it, with `bodies` as rows.
 fn schema_5(name: &str, bodies: &[&str]) -> std::path::PathBuf {
@@ -10,6 +12,7 @@ fn schema_5(name: &str, bodies: &[&str]) -> std::path::PathBuf {
     connection
         .execute_batch(&format!(
             "DROP TABLE found_payload;
+             DROP TABLE accepted_receipts;
              CREATE TABLE found_payload ({COLUMNS}\n  {HEX});
              CREATE INDEX found_payload_due ON found_payload(block_id);
              CREATE INDEX found_payload_retry ON found_payload(retry_at,block_id);
@@ -69,7 +72,7 @@ fn hex_bodies_move_to_bytes_unchanged() {
     let path = schema_5("payload-layout-up", &bodies);
     let mut connection = super::super::connect(&path, false).unwrap();
     super::super::migrate(&mut connection).unwrap();
-    assert_eq!(version(&connection), 6);
+    assert_eq!(version(&connection), 7);
     assert!(!holds_hex(&connection).unwrap());
     let moved = rows(&connection, "lower(hex(body))");
     let expected: Vec<_> = bodies
@@ -97,7 +100,7 @@ fn schema_4_bodies_move_to_bytes() {
     connection.pragma_update(None, "user_version", 4).unwrap();
     let before = rows(&connection, "body_hex");
     super::super::migrate(&mut connection).unwrap();
-    assert_eq!(version(&connection), 6);
+    assert_eq!(version(&connection), 7);
     assert_eq!(rows(&connection, "lower(hex(body))"), before);
 }
 
@@ -144,7 +147,8 @@ fn the_downgrade_gives_an_older_pool_the_same_hex_and_the_upgrade_the_same_bytes
         super::super::migrate(&mut connection).unwrap();
         original
     };
-    downgrade_to_hex(&path).unwrap();
+    assert_eq!(downgrade(&path).unwrap(), 6);
+    assert_eq!(downgrade(&path).unwrap(), 5);
     let connection = super::super::connect(&path, false).unwrap();
     assert_eq!(version(&connection), 5);
     assert!(holds_hex(&connection).unwrap());
@@ -154,7 +158,7 @@ fn the_downgrade_gives_an_older_pool_the_same_hex_and_the_upgrade_the_same_bytes
     drop(connection);
     let mut again = super::super::connect(&path, false).unwrap();
     super::super::migrate(&mut again).unwrap();
-    assert_eq!(version(&again), 6);
+    assert_eq!(version(&again), 7);
     assert_eq!(rows(&again, "lower(hex(body))"), original);
 }
 
@@ -166,25 +170,25 @@ fn the_downgrade_is_refused_while_a_pool_holds_the_database() {
         super::super::migrate(&mut connection).unwrap();
     }
     let held = super::super::process_owner::ProcessOwner::acquire(&path).unwrap();
-    assert!(downgrade_to_hex(&path).is_err());
+    assert!(downgrade(&path).is_err());
     drop(held);
-    downgrade_to_hex(&path).unwrap();
+    assert_eq!(downgrade(&path).unwrap(), 6);
     let connection = super::super::connect(&path, false).unwrap();
-    assert_eq!(version(&connection), 5);
+    assert_eq!(version(&connection), 6);
 }
 
 #[test]
 fn a_downgrade_creates_no_database_where_there_is_none() {
     let path = temp_path("payload-layout-missing").join("pool.sqlite");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    assert!(downgrade_to_hex(&path).is_err());
+    assert!(downgrade(&path).is_err());
     assert!(!path.exists());
 }
 
 #[test]
 fn a_downgrade_of_a_schema_5_database_is_refused() {
     let path = schema_5("payload-layout-old", &["00"]);
-    assert!(downgrade_to_hex(&path).is_err());
+    assert!(downgrade(&path).is_err());
     let connection = super::super::connect(&path, false).unwrap();
     assert_eq!(version(&connection), 5);
     assert_eq!(rows(&connection, "body_hex").len(), 1);

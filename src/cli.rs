@@ -195,16 +195,21 @@ pub struct Cli {
     #[arg(
         long,
         value_name = "DIFFICULTY",
-        help = "Highest share difficulty [default: the network difficulty]"
+        help = "Upper share difficulty before applying the network cap"
     )]
     pub max_difficulty: Option<u64>,
     #[arg(
         long,
         value_name = "COUNT",
         default_value_t = 16,
-        help = "Keep the share difficulty at most the network difficulty divided by this, so every block spreads over at least this many shares; 1 lets one share be a whole block"
+        help = "Divide the network difficulty by this to cap share difficulty"
     )]
     pub shares_per_block: u64,
+    #[arg(
+        long,
+        help = "Remove the network cap for miners that also submit block-only hits"
+    )]
+    pub allow_share_difficulty_above_network: bool,
     #[arg(
         long,
         value_name = "SECONDS",
@@ -337,7 +342,7 @@ pub struct Cli {
     pub tenq_datasets: Option<PathBuf>,
     #[arg(
         long,
-        help = "Restore the previous database schema, then exit; requires the pool to be stopped"
+        help = "Downgrade the database one schema version while the pool is stopped"
     )]
     pub downgrade_database: bool,
     #[arg(

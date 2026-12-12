@@ -205,6 +205,7 @@ fn unsafe_combinations_are_refused() {
     assert!(config(&["--payout-batch-size", "0"]).is_err());
     assert!(config(&["--min-difficulty", "0"]).is_err());
     assert!(config(&["--start-difficulty", "10", "--min-difficulty", "20"]).is_err());
+    assert!(config(&["--max-difficulty", "9223372036854775808"]).is_err());
     assert!(config(&["--pplns-window", "0"]).is_err());
     assert!(config(&["--pplns-window", "1.23456"]).is_err());
     assert!(config(&["--min-payout", "0"]).is_err());
@@ -222,6 +223,17 @@ fn unsafe_combinations_are_refused() {
     assert!(config(&["--node", "http://203.0.113.5:28702"]).is_err());
     assert!(config(&["--node", "https://node.example.org/path"]).is_err());
     assert!(config(&["--payout-fee", "fast"]).is_err());
+}
+
+#[test]
+fn above_network_difficulty_is_opt_in() {
+    assert!(!config(&[]).unwrap().vardiff.allow_above_network);
+    assert!(
+        config(&["--allow-share-difficulty-above-network"])
+            .unwrap()
+            .vardiff
+            .allow_above_network
+    );
 }
 
 #[test]

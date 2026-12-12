@@ -49,7 +49,7 @@ async fn caller_cancellation_cannot_release_physical_write_slots_or_lose_committ
     writer.flush().await;
     assert_eq!(writer.accepting.available_permits(), MAX_ACCEPTING);
     let count: u64 = reader
-        .read(|c| c.query_row("SELECT COUNT(*) FROM accepted_work", [], |r| r.get(0)))
+        .read(|c| c.query_row("SELECT COUNT(*) FROM accepted_receipts", [], |r| r.get(0)))
         .await
         .unwrap();
     assert_eq!(count, MAX_ACCEPTING as u64);
@@ -127,6 +127,7 @@ async fn block_batch_acknowledges_only_a_durable_prefix_and_holds_every_slot() {
     refused.0.weight = 0;
     let tail = claimed_block(&writer, 3);
     let tail_hash = tail.0.fingerprint;
+    let tail_anchor = crate::pow::template::receipt_anchor(&tail.0.header);
     let batch = {
         let writer = writer.clone();
         tokio::spawn(async move {
@@ -163,7 +164,7 @@ async fn block_batch_acknowledges_only_a_durable_prefix_and_holds_every_slot() {
         .unwrap();
     assert_eq!(count, 1);
     assert!(
-        db::accepted::receipt(&reopened, tail_hash)
+        db::accepted::receipt(&reopened, tail_anchor, tail_hash)
             .unwrap()
             .is_none()
     );

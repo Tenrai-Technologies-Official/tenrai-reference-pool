@@ -8,8 +8,9 @@ pub fn window(connection: &Connection, end: u64, work: u128, since: u64) -> Resu
         end > 0 && work > 0,
         "a PPLNS window needs an accepted end and positive work"
     );
-    let mut statement = connection
-        .prepare("SELECT id,time,miner_id,weight FROM shares WHERE id<=?1 ORDER BY id DESC")?;
+    let mut statement = connection.prepare_cached(
+        "SELECT id,time,miner_id,weight FROM shares WHERE id<=?1 ORDER BY id DESC",
+    )?;
     let mut rows = statement.query([i64::try_from(end)?])?;
     let mut window = Window::default();
     let mut weights = BTreeMap::<u32, u128>::new();

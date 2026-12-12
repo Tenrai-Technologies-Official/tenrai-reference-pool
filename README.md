@@ -36,7 +36,7 @@ tenrai-miner -a <address> --stratum stratum+tls://pool.example.org:28741 -w rig1
 tenrai-miner -a <address> --stratum stratum2+tls://pool.example.org:28742 -w rig1 --pool
 ```
 
-The second command requires a V2 listener enabled with `--pplns-listen-v2-tls`. Both versions require TenQ algorithm `3` and specification revision `9`. Use `<address>` or `<address>.<worker>` for the login. Set `d=<n>` to request a fixed share difficulty within the configured bounds.
+The second command requires a V2 listener enabled with `--pplns-listen-v2-tls`. Both versions require TenQ algorithm `3` and specification revision `9`. Use `<address>` or `<address>.<worker>` for the login.
 
 Use a certificate trusted by miners. For the pool's generated self-signed certificate, give miners `stratum.crt` with `--tls-ca`.
 
@@ -44,6 +44,25 @@ The V2 TLS listeners offer [standby jobs](https://github.com/Tenrai-Technologies
 to compatible miners. The pool sends those jobs ahead of a block find and
 acknowledges each block solution individually, including in a batch. Older V2
 miners continue to receive ordinary jobs.
+
+## Share difficulty
+
+VarDiff aims for one share every 20 seconds per connection on PPLNS and SOLO.
+Set `share-interval`, `start-difficulty`, `min-difficulty` and optionally
+`max-difficulty` in the pool config. A miner can append `sd=131072` to its
+password to start VarDiff at that value, or `d=131072` to request fixed
+difficulty. Both use the server's bounds. A fixed difficulty that sends
+too many shares falls back to VarDiff.
+
+The default cap is the network difficulty divided by `shares-per-block`
+(16 by default). Set `shares-per-block` to 1 to cap shares at the block
+difficulty. Enable `allow-share-difficulty-above-network` to remove that
+network cap. Use this mode with miners that submit hits meeting either
+target. The current Tenrai native miner supports this over V1 and V2.
+Block-only hits are relayed normally, use the block difficulty for
+accounting, and are excluded from VarDiff's share count. Block submissions
+still need durable database writes. With fewer, heavier accounting events,
+each PPLNS window can include fewer miners.
 
 ## Rewards and payouts
 
@@ -53,9 +72,10 @@ Payouts require a daemon that reports `durable_request_ids: true`. The pool reco
 
 Stop the pool and wallet daemon before copying or restoring their state. Keep the pool database with the matching wallet vault, `.pending.json`, `.pending/`, `.requests.json` and `.requests.json.sqlite3` files. Include any SQLite journal files and preserve owner-only access.
 
-Schema 6 stores block bodies as bytes. The pool migrates schema 4 and 5 in one transaction.
-To roll back to the previous release, stop the pool and run the new binary with
-`--db <file> --downgrade-database` to restore schema 5.
+Schema 7 groups new share receipts by cut. The pool migrates schemas 4–6 in one
+transaction. With the pool stopped, `--db <file> --downgrade-database` takes
+one step back. The downgrade from 7 to 6 moves and verifies the new receipts
+before switching schemas. The next step, from 6 to 5, restores hex block bodies.
 
 For busy pools, `--commit-bundle-ms` batches SQLite writes within a configurable
 window. The default `0` keeps the standard commit timing. `--commit-bundle-file`

@@ -1,7 +1,6 @@
 use super::{
     AsyncRead, AsyncWrite, Hash384, Job, JobBook, JobNotice, MAX_STANDBY_WINDOW, PendingWork,
     Result, ServerMessage, Session, TEMPLATE_LEASE, TokioInstant, WORK_WAIT, Wire, Work,
-    target_for,
 };
 use crate::work::FillerUpdates;
 use std::{
@@ -333,8 +332,7 @@ where
                 next.replaces == last
                     && self.standby_usable(&next.job.work)
                     && next.job.share_target
-                        == target_for(u128::from(self.vardiff.difficulty()))
-                            .max(next.job.work.template.target)
+                        == self.vardiff.share_target(next.job.work.template.target)
             })
     }
 
@@ -407,9 +405,7 @@ where
             || !self.standby_usable(&job.work)
             || !already_committed
                 && self.standby.window > 1
-                && job.share_target
-                    != target_for(u128::from(self.vardiff.difficulty()))
-                        .max(job.work.template.target)
+                && job.share_target != self.vardiff.share_target(job.work.template.target)
         {
             if offered {
                 self.jobs.note_removal(job.id, "standby_discarded");

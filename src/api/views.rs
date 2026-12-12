@@ -54,6 +54,7 @@ pub struct PoolView {
     pplns_lookback_minutes: u64,
     share_interval: u64,
     shares_per_block: u64,
+    allow_share_difficulty_above_network: bool,
     start_difficulty: u64,
     min_difficulty: u64,
     payouts: PayoutPolicy,
@@ -298,6 +299,7 @@ pub async fn pool(api: &Api) -> anyhow::Result<PoolView> {
         pplns_lookback_minutes: config.pplns.lookback.as_secs() / 60,
         share_interval: config.vardiff.share_interval,
         shares_per_block: config.vardiff.shares_per_block,
+        allow_share_difficulty_above_network: config.vardiff.allow_above_network,
         start_difficulty: config.vardiff.start,
         min_difficulty: config.vardiff.min,
         payouts: PayoutPolicy {

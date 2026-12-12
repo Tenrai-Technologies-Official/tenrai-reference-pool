@@ -6,6 +6,7 @@ fn settings() -> VardiffSettings {
         min: 10,
         max: None,
         shares_per_block: 1,
+        allow_above_network: false,
         share_interval: 10,
         tolerance_percent: 25,
         max_step: 4,
@@ -46,6 +47,42 @@ fn a_worker_starts_at_the_start_difficulty() {
     let vardiff = Vardiff::new(settings(), Instant::now());
     assert_eq!(vardiff.difficulty(), 1_000);
     assert!(!vardiff.is_fixed());
+}
+
+#[test]
+fn a_miner_can_seed_vardiff_inside_the_operator_bounds() {
+    let mut vardiff = Vardiff::new(
+        VardiffSettings {
+            max: Some(50_000),
+            ..settings()
+        },
+        Instant::now(),
+    );
+    vardiff.seed(60_000);
+    assert_eq!(vardiff.difficulty(), 50_000);
+    vardiff.seed(1);
+    assert_eq!(vardiff.difficulty(), 10);
+    assert!(!vardiff.is_fixed());
+}
+
+#[test]
+fn the_opt_in_pool_can_issue_harder_share_targets() {
+    let block = target_for(100);
+    let mut vardiff = Vardiff::new(settings(), Instant::now());
+    vardiff.set_ceiling(100);
+    assert_eq!(vardiff.share_target(block), block);
+
+    let mut vardiff = Vardiff::new(
+        VardiffSettings {
+            allow_above_network: true,
+            ..settings()
+        },
+        Instant::now(),
+    );
+    vardiff.set_ceiling(100);
+    assert_eq!(vardiff.share_target(block), target_for(1_000));
+    vardiff.fix(u64::MAX);
+    assert_eq!(vardiff.difficulty(), MAX_SHARE_DIFFICULTY);
 }
 
 #[test]

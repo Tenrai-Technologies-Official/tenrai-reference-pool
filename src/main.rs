@@ -26,9 +26,9 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if cli.downgrade_database {
-        return match tenrai_pool::db::downgrade_to_hex(&cli.db) {
-            Ok(()) => {
-                tracing::info!("{} restored to the previous schema", cli.db.display());
+        return match tenrai_pool::db::downgrade(&cli.db) {
+            Ok(version) => {
+                tracing::info!("{} is at schema {version}", cli.db.display());
                 ExitCode::SUCCESS
             }
             Err(error) => {

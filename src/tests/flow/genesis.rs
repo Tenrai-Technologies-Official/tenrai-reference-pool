@@ -17,7 +17,7 @@ async fn real_genesis_anchor_work_is_durable_before_the_pool_acknowledges_it() {
     let (height, payloads, proofs): (u64, u64, u64) = connection
         .query_row(
             "SELECT height,(SELECT COUNT(*) FROM found_payload WHERE block_id=b.id),
-         (SELECT COUNT(*) FROM accepted_work WHERE block_id=b.id) FROM blocks b WHERE hash=?1",
+         (SELECT COUNT(*) FROM accepted_receipts WHERE block_id=b.id) FROM blocks b WHERE hash=?1",
             [hash.to_hex()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )

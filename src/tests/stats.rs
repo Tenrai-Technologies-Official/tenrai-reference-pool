@@ -34,6 +34,7 @@ fn a_round_of_block_hard_shares_has_no_effort() {
         min: 50,
         max: None,
         shares_per_block: 16,
+        allow_above_network: false,
         share_interval: 20,
         tolerance_percent: 30,
         max_step: 4,

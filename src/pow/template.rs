@@ -199,6 +199,13 @@ pub fn block_id(header: &[u8; HEADER_BYTES]) -> Hash384 {
     domain_hash(BLOCK_ID_DOMAIN, &[header])
 }
 
+/// The first eight bytes of the work reference, the same for every proof built on one anchor.
+pub(crate) fn receipt_anchor(header: &[u8; HEADER_BYTES]) -> [u8; 8] {
+    let mut anchor = [0; 8];
+    anchor.copy_from_slice(&header[WORK_REF_AT..WORK_REF_AT + 8]);
+    anchor
+}
+
 /// The body starts with a one-byte parent count, the parent IDs and a big-endian transaction count.
 fn body_transactions(body: &[u8]) -> Option<u32> {
     let parents = usize::from(*body.first()?);

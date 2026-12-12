@@ -127,7 +127,7 @@ async fn replaying_a_recovered_old_reward_books_the_original_block_only_once_aft
     );
     let receipts = reader
         .read(|connection| {
-            connection.query_row("SELECT COUNT(*) FROM accepted_work", [], |row| {
+            connection.query_row("SELECT COUNT(*) FROM accepted_receipts", [], |row| {
                 row.get::<_, u64>(0)
             })
         })

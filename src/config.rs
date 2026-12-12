@@ -11,6 +11,7 @@ use url::Url;
 
 pub const ATOMS_PER_TRAI: u64 = 100_000_000;
 pub const BASIS_POINTS: u32 = 10_000;
+pub(crate) const MAX_SHARE_DIFFICULTY: u64 = i64::MAX as u64;
 const MAX_CLIENT_LIMIT: u32 = 65_536;
 const OWN_CERTIFICATE: &str = "stratum.crt";
 const OWN_KEY: &str = "stratum.key";
@@ -69,6 +70,7 @@ pub struct VardiffSettings {
     pub min: u64,
     pub max: Option<u64>,
     pub shares_per_block: u64,
+    pub allow_above_network: bool,
     pub share_interval: u64,
     pub tolerance_percent: u32,
     pub max_step: u32,
@@ -476,6 +478,9 @@ fn vardiff(cli: &Cli) -> Result<VardiffSettings> {
     {
         bail!("--max-difficulty must not be below --start-difficulty");
     }
+    if cli.max_difficulty.unwrap_or(cli.start_difficulty) > MAX_SHARE_DIFFICULTY {
+        bail!("share difficulty must be at most {MAX_SHARE_DIFFICULTY}");
+    }
     if !(1..=3_600).contains(&cli.share_interval) {
         bail!("--share-interval must be between 1 and 3600");
     }
@@ -496,6 +501,7 @@ fn vardiff(cli: &Cli) -> Result<VardiffSettings> {
         min: cli.min_difficulty,
         max: cli.max_difficulty,
         shares_per_block: cli.shares_per_block,
+        allow_above_network: cli.allow_share_difficulty_above_network,
         share_interval: cli.share_interval,
         tolerance_percent: cli.vardiff_tolerance,
         max_step: cli.vardiff_max_step,

@@ -1,6 +1,7 @@
 pub mod accepted;
 pub mod bundle;
 mod checkpoint;
+mod downgrade;
 mod money;
 mod payload_layout;
 mod process_owner;
@@ -20,7 +21,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub use payload_layout::downgrade_to_hex;
+pub use downgrade::downgrade;
 pub use writer::{BlockCredit, NewBlock, Op, Writer};
 
 /// Hold the OS lease across physical work, even after async cancellation.
@@ -30,8 +31,9 @@ pub(crate) struct ProcessLease {
 }
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 6;
-const PREVIOUS_SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 7;
+const PREVIOUS_SCHEMA_VERSION: i64 = 6;
+const HEX_PAYLOAD_SCHEMA_VERSION: i64 = 5;
 const MIN_SUPPORTED_SCHEMA: i64 = 4;
 const READERS: usize = 4;
 /// Checkpoint on a separate connection to keep writes moving.
@@ -205,6 +207,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     // Validate the work layout before updating the schema version.
     transaction.prepare("SELECT progress FROM blocks LIMIT 0")?;
     transaction.prepare("SELECT job_id,nonce FROM accepted_work LIMIT 0")?;
+    transaction.prepare("SELECT anchor,fingerprint,job_id,nonce FROM accepted_receipts LIMIT 0")?;
     transaction.prepare("SELECT retry_height,retry_at,body FROM found_payload LIMIT 0")?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
