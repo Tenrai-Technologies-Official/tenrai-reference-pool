@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn delayed_requests_do_not_refill_the_same_interval_twice() {
+    let mut bucket = TokenBucket::per_minute(60, 1).unwrap();
+    let start = Instant::now();
+    let next = start + Duration::from_secs(1);
+    assert!(bucket.allow_at(start));
+    assert!(bucket.allow_at(next));
+    assert!(!bucket.allow_at(start));
+    assert!(!bucket.allow_at(next));
+    assert!(bucket.allow_at(next + Duration::from_secs(1)));
+}
+
+#[test]
 fn a_bucket_refills_at_its_rate() {
     let mut bucket = TokenBucket::per_minute(20, 2).unwrap();
     assert!(bucket.allow());
@@ -20,6 +32,20 @@ fn a_refunded_token_can_be_spent_again_up_to_the_burst() {
     bucket.refund();
     assert!(bucket.allow());
     assert!(!bucket.allow());
+}
+
+#[test]
+fn unused_stall_credit_expires_at_the_next_tick() {
+    let mut bucket = TokenBucket::per_minute(60, 2).unwrap();
+    bucket.stalled(Duration::from_secs(3));
+    bucket.stalled(Duration::from_secs(1));
+    let now = Instant::now();
+    assert_eq!((0..8).filter(|_| bucket.allow_at(now)).count(), 3);
+
+    bucket.stalled(Duration::from_secs(4));
+    bucket.stalled(Duration::ZERO);
+    let now = Instant::now();
+    assert_eq!((0..8).filter(|_| bucket.allow_at(now)).count(), 2);
 }
 
 #[test]

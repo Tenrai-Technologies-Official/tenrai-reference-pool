@@ -122,6 +122,10 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn per_minute(count: u64, burst: u32) -> Option<Self> {
+        Self::per_minute_at(count, burst, Instant::now())
+    }
+
+    pub(crate) fn per_minute_at(count: u64, burst: u32, now: Instant) -> Option<Self> {
         if count == 0 || burst == 0 {
             return None;
         }
@@ -131,7 +135,7 @@ impl TokenBucket {
             per_minute: u128::from(count) * TOKEN,
             burst,
             remainder: 0,
-            refilled: Instant::now(),
+            refilled: now,
         })
     }
 
@@ -155,8 +159,9 @@ impl TokenBucket {
     /// Adds the tokens of requests that queued up while the receiver stalled.
     pub fn stalled(&mut self, stalled: Duration) {
         self.refill(Instant::now());
-        let earned = stalled.as_nanos() * self.per_minute / NANOS_PER_MINUTE;
-        self.tokens = self.tokens.saturating_add(earned);
+        let earned = stalled.as_nanos().saturating_mul(self.per_minute) / NANOS_PER_MINUTE;
+        // Unused catch-up credit belongs to the previous tick.
+        self.tokens = self.tokens.min(self.burst).saturating_add(earned);
     }
 
     pub fn set_per_minute(&mut self, count: u64) {
@@ -164,12 +169,18 @@ impl TokenBucket {
     }
 
     fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.refilled).as_nanos();
-        self.refilled = now;
-        if elapsed == 0 || self.tokens >= self.burst {
+        // Concurrent requests can reach the lock out of timestamp order.
+        if now <= self.refilled {
             return;
         }
-        let accrued = elapsed * self.per_minute + self.remainder;
+        let elapsed = now.duration_since(self.refilled).as_nanos();
+        self.refilled = now;
+        if self.tokens >= self.burst {
+            return;
+        }
+        let accrued = elapsed
+            .saturating_mul(self.per_minute)
+            .saturating_add(self.remainder);
         let earned = accrued / NANOS_PER_MINUTE;
         self.remainder = accrued % NANOS_PER_MINUTE;
         self.tokens = self.tokens.saturating_add(earned).min(self.burst);

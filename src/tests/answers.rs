@@ -26,6 +26,30 @@ async fn requests_that_miss_together_build_the_answer_once() {
 }
 
 #[tokio::test]
+async fn cancelled_requests_release_their_build_gate() {
+    let answers = Answers::default();
+    let ttl = Duration::from_secs(30);
+    let build = std::future::pending::<Result<Option<Bytes>, ()>>;
+    let mut first = Box::pin(answers.get_or_build("pool", ttl, build));
+    let mut waiting = Box::pin(answers.get_or_build("pool", ttl, build));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(waiting);
+    assert_eq!(locked(&answers.building).len(), 1);
+    drop(first);
+    assert!(locked(&answers.building).is_empty());
+
+    let result = answers
+        .get_or_build("pool", ttl, || async {
+            Ok::<_, ()>(Some(Bytes::from_static(b"{}")))
+        })
+        .await;
+    assert!(matches!(result, Ok(Some(_))));
+    assert!(locked(&answers.building).is_empty());
+}
+
+#[tokio::test]
 async fn a_failed_or_empty_build_is_not_kept() {
     let answers = Answers::default();
     let failed = answers

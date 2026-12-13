@@ -67,11 +67,11 @@ impl Limits {
                 clients.clear();
             }
         }
-        let Some(fresh) = TokenBucket::per_minute(self.per_minute, self.burst) else {
+        let Some(fresh) = TokenBucket::per_minute_at(self.per_minute, self.burst, now) else {
             return false;
         };
         let (bucket, seen) = clients.entry(client).or_insert((fresh, now));
-        *seen = now;
+        *seen = (*seen).max(now);
         bucket.allow_at(now)
     }
 }
@@ -82,6 +82,35 @@ pub struct BuildTime {
     left: i128,
     burst: i128,
     refilled: Instant,
+}
+
+pub struct BuildCharge {
+    budget: Arc<Mutex<BuildTime>>,
+    started: Instant,
+}
+
+impl BuildCharge {
+    pub fn begin(budget: Arc<Mutex<BuildTime>>) -> Option<Self> {
+        let mut time = budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let started = Instant::now();
+        if !time.admit(started) {
+            return None;
+        }
+        drop(time);
+        Some(Self { budget, started })
+    }
+}
+
+impl Drop for BuildCharge {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .charge(elapsed);
+    }
 }
 
 impl BuildTime {

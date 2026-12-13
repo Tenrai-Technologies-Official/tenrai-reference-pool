@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::net::TcpListener;
 use tower_http::timeout::TimeoutLayer;
@@ -214,18 +214,10 @@ impl Api {
             let Some(budget) = budget else {
                 return make().await;
             };
-            let time = || {
-                budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            };
-            if !time().admit(Instant::now()) {
+            let Some(_charge) = limit::BuildCharge::begin(budget) else {
                 anyhow::bail!("no build time left");
-            }
-            let started = Instant::now();
-            let made = make().await;
-            time().charge(started.elapsed());
-            made
+            };
+            make().await
         };
         match self.answers.get_or_build(&key, ttl, made).await {
             Ok(Some(bytes)) => json_bytes(bytes),

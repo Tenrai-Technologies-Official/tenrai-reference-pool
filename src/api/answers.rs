@@ -41,6 +41,23 @@ fn weight(key: &str, value: &Bytes) -> usize {
     key.len() + value.len()
 }
 
+struct GateCleanup<'a> {
+    building: &'a Mutex<HashMap<String, Gate>>,
+    key: &'a str,
+}
+
+impl Drop for GateCleanup<'_> {
+    fn drop(&mut self) {
+        let mut building = locked(self.building);
+        if building
+            .get(self.key)
+            .is_some_and(|gate| Arc::strong_count(gate) == 1)
+        {
+            building.remove(self.key);
+        }
+    }
+}
+
 impl Default for Answers {
     fn default() -> Self {
         Self {
@@ -68,23 +85,21 @@ impl Answers {
         if let Some(bytes) = self.lookup(key, ttl) {
             return Ok(Some(bytes));
         }
+        // Drop the caller's gate before checking for waiters, even on cancellation.
+        let _cleanup = GateCleanup {
+            building: &self.building,
+            key,
+        };
         let gate = Arc::clone(locked(&self.building).entry(key.to_owned()).or_default());
-        let turn = gate.lock().await;
-        let answer = match self.lookup(key, ttl) {
+        let _turn = gate.lock().await;
+        match self.lookup(key, ttl) {
             Some(bytes) => Ok(Some(bytes)),
             None => build().await.inspect(|built| {
                 if let Some(bytes) = built {
                     self.store(key, ttl, bytes.clone());
                 }
             }),
-        };
-        drop(turn);
-        let mut building = locked(&self.building);
-        // The map and this caller own the only references to the gate.
-        if Arc::strong_count(&gate) <= 2 {
-            building.remove(key);
         }
-        answer
     }
 
     fn lookup(&self, key: &str, ttl: Duration) -> Option<Bytes> {

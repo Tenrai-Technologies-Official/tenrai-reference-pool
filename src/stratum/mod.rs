@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tokio_rustls::TlsAcceptor;
 use wire::Wire;
@@ -67,9 +67,19 @@ pub async fn serve(
         if let Transport::Web(origins) = &transport
             && peer.ip().is_loopback()
         {
-            let (origins, handshakes, hub) =
-                (origins.clone(), Arc::clone(&handshakes), Arc::clone(&hub));
-            sessions.spawn(proxied(socket, peer, mode, origins, handshakes, hub));
+            let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
+                hub.stats.refused();
+                tracing::debug!("{peer} refused: too many WebSocket handshakes at once");
+                continue;
+            };
+            sessions.spawn(proxied(
+                socket,
+                peer,
+                mode,
+                origins.clone(),
+                permit,
+                Arc::clone(&hub),
+            ));
             continue;
         }
         let Some(lease) = lease(&hub, peer) else {
@@ -134,13 +144,9 @@ async fn proxied(
     proxy: SocketAddr,
     mode: Mode,
     origins: WebOrigins,
-    handshakes: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
     hub: Arc<Hub>,
 ) {
-    let Ok(permit) = handshakes.try_acquire_owned() else {
-        tracing::debug!("{proxy} refused: too many WebSocket handshakes at once");
-        return;
-    };
     let (stream, forwarded) = match web::accept(socket, &origins, true).await {
         Ok(accepted) => accepted,
         Err(error) => {

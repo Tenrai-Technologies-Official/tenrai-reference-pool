@@ -15,6 +15,30 @@ fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
 }
 
 #[test]
+fn dropping_a_partial_build_charges_elapsed_time() {
+    let budget = Arc::new(Mutex::new(BuildTime::new(Duration::from_secs(2))));
+    let mut charge = BuildCharge::begin(Arc::clone(&budget)).unwrap();
+    charge.started -= Duration::from_secs(1);
+    drop(charge);
+    assert!(budget.lock().unwrap().left <= nanos(Duration::from_secs(1)));
+}
+
+#[test]
+fn a_delayed_request_cannot_spend_the_same_refill_twice() {
+    let limits = Limits::new(60);
+    let client = IpAddr::from([192, 0, 2, 1]);
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert!(limits.allow(client, start));
+    }
+    let next = start + Duration::from_secs(1);
+    assert!(limits.allow(client, next));
+    assert!(!limits.allow(client, start));
+    assert!(!limits.allow(client, next));
+    assert!(limits.allow(client, next + Duration::from_secs(1)));
+}
+
+#[test]
 fn a_client_gets_its_burst_and_then_waits() {
     let limits = Limits::new(60);
     let now = Instant::now();
