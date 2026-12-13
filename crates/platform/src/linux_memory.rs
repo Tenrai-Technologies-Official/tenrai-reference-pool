@@ -1,6 +1,6 @@
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path},
 };
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -26,30 +26,57 @@ fn mem_available(meminfo: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// Headroom under the memory limits of this cgroup and its parents.
+/// Room under the memory limits of this process's cgroup and its parents, as in a container.
 fn cgroup_room(own: &str) -> Option<u64> {
-    if let Some(path) = own.lines().find_map(|line| line.strip_prefix("0::")) {
-        let root = Path::new(CGROUP_ROOT);
-        let mut dir = root.join(path.trim().trim_start_matches('/'));
-        let mut least = None;
-        loop {
-            if let Some(room) = room_in(&dir, "memory.max", "memory.current", "inactive_file") {
-                least = Some(least.map_or(room, |least: u64| least.min(room)));
-            }
-            if dir == root || !dir.pop() {
-                return least;
-            }
-        }
-    }
-    room_in(
-        &PathBuf::from(CGROUP_ROOT).join("memory"),
-        "memory.limit_in_bytes",
-        "memory.usage_in_bytes",
-        "total_inactive_file",
-    )
+    cgroup_room_at(Path::new(CGROUP_ROOT), own)
 }
 
-/// None if unlimited ("max" in cgroup v2). Reclaimable page cache counts as free.
+fn cgroup_room_at(root: &Path, own: &str) -> Option<u64> {
+    // On hybrid hosts the memory controller can still belong to v1.
+    let legacy = own.lines().find_map(|line| {
+        let (_, rest) = line.split_once(':')?;
+        let (controllers, path) = rest.split_once(':')?;
+        controllers
+            .split(',')
+            .any(|name| name == "memory")
+            .then_some(path)
+    });
+    let unified = own.lines().find_map(|line| line.strip_prefix("0::"));
+    let (base, path, limit, usage, cache) = match (legacy, unified) {
+        (None, Some(path)) => (
+            root.to_owned(),
+            path,
+            "memory.max",
+            "memory.current",
+            "inactive_file",
+        ),
+        (legacy, _) => (
+            root.join("memory"),
+            legacy.unwrap_or("/"),
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "total_inactive_file",
+        ),
+    };
+    let mut dir = base.clone();
+    for component in Path::new(path.trim_start_matches('/')).components() {
+        let Component::Normal(name) = component else {
+            return room_in(&base, limit, usage, cache);
+        };
+        dir.push(name);
+    }
+    let mut least = None;
+    loop {
+        if let Some(room) = room_in(&dir, limit, usage, cache) {
+            least = Some(least.map_or(room, |least: u64| least.min(room)));
+        }
+        if dir == base || !dir.pop() {
+            return least;
+        }
+    }
+}
+
+/// None without a limit, which cgroup v2 writes as "max"; page cache the kernel can drop counts as free.
 fn room_in(dir: &Path, limit: &str, usage: &str, reclaimable: &str) -> Option<u64> {
     let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
     let limit = read(limit)?.trim().parse::<u64>().ok()?;

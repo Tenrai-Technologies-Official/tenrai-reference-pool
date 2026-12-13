@@ -34,3 +34,38 @@ fn a_cgroup_limit_leaves_its_room_and_max_means_none() {
     assert_eq!(room, Some(2 << 30));
     assert_eq!(unlimited, None);
 }
+
+#[test]
+fn memory_limits_follow_the_controller_and_its_ancestors() {
+    let root = std::env::temp_dir().join(format!("tenrai-cgroup-tree-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let write = |path: &str, limit: u64, used: u64, legacy: bool| {
+        let dir = root.join(path);
+        fs::create_dir_all(&dir).unwrap();
+        let (maximum, current) = if legacy {
+            ("memory.limit_in_bytes", "memory.usage_in_bytes")
+        } else {
+            ("memory.max", "memory.current")
+        };
+        fs::write(dir.join(maximum), limit.to_string()).unwrap();
+        fs::write(dir.join(current), used.to_string()).unwrap();
+    };
+    write("memory", 16, 4, true);
+    write("memory/group", 8, 6, true);
+    write("memory/group/node", 4, 3, true);
+    write("group", 8, 6, false);
+    write("group/node", 4, 1, false);
+    let room = |own| cgroup_room_at(&root, own);
+    assert_eq!(room("0::/group/node\n"), Some(2));
+    assert_eq!(room("5:memory:/\n"), Some(12));
+    assert_eq!(room("5:memory:/group/node\n"), Some(1));
+    assert_eq!(room("0::/group/node\n5:memory:/group/node\n"), Some(1));
+    assert_eq!(room("5:memory:/../group/node\n"), Some(12));
+    fs::write(
+        root.join("memory/group/node/memory.stat"),
+        "total_inactive_file 2\n",
+    )
+    .unwrap();
+    assert_eq!(room("5:memory:/group/node\n"), Some(2));
+    fs::remove_dir_all(&root).unwrap();
+}

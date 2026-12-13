@@ -16,7 +16,9 @@ const SAVE_EVERY: Duration = Duration::from_secs(60);
 const RATES_EVERY: Duration = Duration::from_secs(30);
 const WORK_PRUNE_EVERY: Duration = Duration::from_secs(30);
 const WORK_PRUNE_PAUSE: Duration = Duration::from_millis(100);
-const BLOCK_TRIM_EVERY: Duration = Duration::from_secs(600);
+// Small trims every few seconds spread the random hash index deletes.
+const BLOCK_TRIM_EVERY: Duration = Duration::from_secs(2);
+const WORKER_RETIRE_EVERY: Duration = Duration::from_secs(600);
 const TRIM_PAUSE: Duration = Duration::from_secs(1);
 const RETENTION_MARGIN_MILLIS: u64 = 600_000;
 /// Hashrate history kept for the charts.
@@ -92,12 +94,20 @@ pub fn start(hub: Arc<Hub>, node: NodeClient) -> Vec<tokio::task::JoinHandle<()>
             }
         },
     ));
+    let retirement = Arc::clone(&hub);
+    jobs.push(crate::lifecycle::spawn(hub.shutdown.clone(), async move {
+        let mut ticker = interval_at(Instant::now() + WORK_PRUNE_EVERY / 2, WORKER_RETIRE_EVERY);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            retire_workers(&retirement).await;
+        }
+    }));
     jobs.push(crate::lifecycle::spawn(hub.shutdown.clone(), async move {
         let mut ticker = interval_at(Instant::now() + WORK_PRUNE_EVERY / 2, BLOCK_TRIM_EVERY);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            retire_workers(&hub).await;
             trim_saved_blocks(&hub).await;
         }
     }));
