@@ -116,13 +116,19 @@ impl Blocks {
                     .iter()
                     .map(|(_, block, _)| block.id)
                     .collect::<Vec<_>>();
-                let closed = self
+                let closed = match self
                     .reader
                     .read(move |c| read::expired_at(c, &ids, at))
-                    .await?;
-                if closed.is_empty() {
-                    return Err(error);
-                }
+                    .await
+                {
+                    Ok(closed) if !closed.is_empty() => closed,
+                    Ok(_) => return Err(error),
+                    Err(read) => {
+                        return Err(
+                            error.context(format!("the outcome read-back failed: {read:#}"))
+                        );
+                    }
+                };
                 tracing::warn!(
                     "{} expired blocks closed despite an unclear answer: {error:#}",
                     closed.len()
