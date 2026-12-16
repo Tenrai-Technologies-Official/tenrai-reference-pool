@@ -115,7 +115,11 @@ impl Drain {
 
 impl Ledger {
     /// One durable commit per page; a busy writer or a slow node backs it off.
-    pub(super) async fn expire_page(&mut self) {
+    pub(super) async fn expire_page(
+        &mut self,
+        events: &mut mpsc::Receiver<ChainEvent>,
+        lookups: &mut tokio::time::Interval,
+    ) {
         if self.hub.writer.queued() > WRITER_BACKLOG {
             self.drain.next(true);
             return;
@@ -148,17 +152,34 @@ impl Ledger {
                 window_end: block.window_end,
             })
             .collect::<Vec<_>>();
+        let mut pending = queries.iter().map(|q| q.id).collect::<HashSet<_>>();
         let started = Instant::now();
         let answers = if queries.is_empty() {
             Vec::new()
         } else {
-            match timeout(
+            let node = self.node.clone();
+            let page = timeout(
                 PAGE_BUDGET,
-                self.node
-                    .blocks_in_registration_windows(&queries, self.hub.chain_id, LOOKUP_GRACE),
-            )
-            .await
-            {
+                node.blocks_in_registration_windows(&queries, self.hub.chain_id, LOOKUP_GRACE),
+            );
+            // Resume the same requests after a cut. Dropping this future cancels the page.
+            tokio::pin!(page);
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    event = events.recv() => {
+                        let Some(event) = event else { return };
+                        let gap = matches!(event, ChainEvent::Gap);
+                        self.handle_event(event, lookups, Some(&mut pending)).await;
+                        if gap {
+                            self.drain.next(true);
+                            return;
+                        }
+                    }
+                    result = &mut page => break result,
+                }
+            };
+            match result {
                 Ok(Ok(answers)) => answers,
                 Ok(Err(error)) => {
                     tracing::debug!("cannot check expired work: {error}");
@@ -178,13 +199,16 @@ impl Ledger {
         for ((id, block), answer) in candidates.into_iter().zip(answers) {
             match answer {
                 Ok(state) => {
-                    if let Some(reason) = findings.note(id, state, height) {
+                    if let Some(reason) = findings.note(id, state, height)
+                        && pending.contains(&id)
+                    {
                         expired.push((id, block, reason));
                     }
                 }
                 Err(error) => tracing::debug!("cannot look up block {id}: {error}"),
             }
         }
+        findings.stages.retain(|(id, _)| pending.contains(id));
         let Findings { stages, rewards } = findings;
         if !stages.is_empty()
             && let Err(error) = self.hub.blocks.record_stages(&self.hub, &stages).await

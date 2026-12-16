@@ -9,7 +9,7 @@ use crate::{
     node::{NodeClient, events::ChainEvent},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -83,21 +83,30 @@ impl Ledger {
         loop {
             tokio::select! {
                 biased;
-                event=events.recv()=>match event {
-                    Some(ChainEvent::Head(_))=>self.refresh_head().await,
-                    Some(ChainEvent::Cut(height))=>self.process_cut_hint(height).await,
-                    Some(ChainEvent::Gap)=>{
-                        // Missed cuts may have settled open blocks.
-                        self.refresh_head().await;
-                        self.look_up().await;
-                        lookups.reset();
-                    }
-                    None=>return,
-                },
-                _=lookups.tick()=>self.look_up().await,
-                ()=sleep_until(self.drain.due())=>self.expire_page().await,
+                event = events.recv() => {
+                    let Some(event) = event else { return };
+                    self.handle_event(event, &mut lookups, None).await;
+                }
+                _ = lookups.tick() => self.look_up().await,
+                () = sleep_until(self.drain.due()) => self.expire_page(&mut events, &mut lookups).await,
             }
             self.report_if_due();
+        }
+    }
+    async fn handle_event(
+        &mut self,
+        event: ChainEvent,
+        lookups: &mut tokio::time::Interval,
+        pending: Option<&mut HashSet<Hash384>>,
+    ) {
+        match event {
+            ChainEvent::Head(_) => self.refresh_head().await,
+            ChainEvent::Cut(height) => self.process_cut_hint(height, pending).await,
+            ChainEvent::Gap => {
+                self.refresh_head().await;
+                self.look_up().await;
+                lookups.reset();
+            }
         }
     }
     fn advance(&self, height: u64) {
@@ -135,7 +144,7 @@ impl Ledger {
             self.advance(height);
         }
     }
-    async fn process_cut_hint(&mut self, height: u64) {
+    async fn process_cut_hint(&mut self, height: u64, pending: Option<&mut HashSet<Hash384>>) {
         let Some(mut head) = self.verified_head().await else {
             return;
         };
@@ -160,6 +169,17 @@ impl Ledger {
                 return;
             }
         };
+        // A live cut rules out expiry even if its database write needs a retry.
+        if let Some(pending) = pending {
+            for id in cut
+                .registered_blocks
+                .iter()
+                .chain(&cut.executed_blocks)
+                .chain(cut.rewards.iter().flatten().map(|(id, _)| id))
+            {
+                pending.remove(id);
+            }
+        }
         let stages = cut
             .registered_blocks
             .into_iter()
