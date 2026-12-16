@@ -357,6 +357,41 @@ pub(super) fn outcome(
     Ok(())
 }
 
+/// Every row binds the identity and window it was checked with, and only unprogressed open work.
+pub(super) fn expire(
+    transaction: &Transaction<'_>,
+    rows: &[ExpiredBlock],
+    at: u64,
+) -> Result<Vec<i64>> {
+    anyhow::ensure!(
+        rows.len() <= crate::db::accepted::read::EXPIRY_PAGE,
+        "expired block batch exceeds its page"
+    );
+    let mut close = transaction.prepare_cached(
+        "UPDATE blocks SET status=?5,reason=?6,done_at=?7
+         WHERE id=?1 AND hash=?2 AND height=?3 AND window_end=?4 AND status<2 AND progress=0",
+    )?;
+    let mut payload = transaction.prepare_cached("DELETE FROM found_payload WHERE block_id=?1")?;
+    let done_at = int(at.into());
+    let mut closed = Vec::new();
+    for row in rows {
+        let changed = close.execute(params![
+            row.id,
+            row.hash.to_hex(),
+            i64::try_from(row.height)?,
+            i64::try_from(row.window_end)?,
+            BlockStatus::Expired.code(),
+            row.reason,
+            done_at
+        ])?;
+        if changed == 1 {
+            payload.execute([row.id])?;
+            closed.push(row.id);
+        }
+    }
+    Ok(closed)
+}
+
 pub(super) fn replay(
     transaction: &Transaction<'_>,
     job: Hash384,

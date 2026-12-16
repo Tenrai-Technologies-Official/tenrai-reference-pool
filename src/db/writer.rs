@@ -51,6 +51,14 @@ pub struct BlockCredit {
     pub credits: Vec<(u32, u64)>,
 }
 
+pub struct ExpiredBlock {
+    pub id: i64,
+    pub hash: Hash384,
+    pub height: u64,
+    pub window_end: u64,
+    pub reason: &'static str,
+}
+
 pub enum Op {
     AcceptWork {
         request: Box<super::accepted::AcceptedWork>,
@@ -126,6 +134,12 @@ pub enum Op {
         status: BlockStatus,
         reason: Option<String>,
         at: u64,
+    },
+    /// Answers the IDs it closed; a row that changed since it was read stays open.
+    BlocksExpired {
+        rows: Vec<ExpiredBlock>,
+        at: u64,
+        done: oneshot::Sender<Result<Vec<i64>, String>>,
     },
     /// Credits confirmed blocks once; blocks that are no longer open are skipped.
     Credit {
@@ -809,6 +823,10 @@ fn apply(
                 )?
                 .execute(params![id, status.code(), reason, done])?;
         }
+        Op::BlocksExpired { rows, at, done } => {
+            let closed = accepted::expire(transaction, &rows, at)?;
+            replies.push(answer(done, closed));
+        }
         Op::Credit {
             cut,
             blocks,
@@ -994,6 +1012,9 @@ mod retention;
 
 #[cfg(test)]
 mod accepted_tests;
+
+#[cfg(test)]
+mod expiry_tests;
 
 #[cfg(test)]
 mod gathering_tests;

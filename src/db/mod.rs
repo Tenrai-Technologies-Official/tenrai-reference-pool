@@ -22,7 +22,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use downgrade::downgrade;
-pub use writer::{BlockCredit, NewBlock, Op, Writer};
+pub use writer::{BlockCredit, ExpiredBlock, NewBlock, Op, Writer};
 
 /// Hold the OS lease across physical work, even after async cancellation.
 #[derive(Clone)]

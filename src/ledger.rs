@@ -15,8 +15,9 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::{MissedTickBehavior, interval, sleep},
+    time::{MissedTickBehavior, interval, sleep, sleep_until},
 };
+mod expiry;
 mod reward_recovery;
 
 const LOOKUP_EVERY: Duration = Duration::from_secs(30);
@@ -38,6 +39,7 @@ pub struct Ledger {
     fee_recipients: Vec<(u32, u32)>,
     saved_height: u64,
     lookup_after: i64,
+    drain: expiry::Drain,
     report: Report,
     reward_wallet: Option<crate::wallet::Wallet>,
 }
@@ -70,6 +72,7 @@ impl Ledger {
             fee_recipients,
             saved_height,
             lookup_after: 0,
+            drain: expiry::Drain::new(),
             report: Report::default(),
             reward_wallet,
         }
@@ -92,6 +95,7 @@ impl Ledger {
                     None=>return,
                 },
                 _=lookups.tick()=>self.look_up().await,
+                ()=sleep_until(self.drain.due())=>self.expire_page().await,
             }
             self.report_if_due();
         }
@@ -338,8 +342,7 @@ impl Ledger {
         }
         let height = *self.heights.borrow();
         let mut recoveries = 0;
-        let mut stages = Vec::new();
-        let mut rewards = Vec::new();
+        let mut findings = expiry::Findings::default();
         for (id, block) in page {
             // Leave unprocessed rows for the next pass.
             if recoveries == reward_recovery::MAX_RECOVERIES {
@@ -364,61 +367,17 @@ impl Ledger {
                     continue;
                 }
             };
-            if let Some(state) = state {
-                let stage = if state.execution_height.is_some() {
-                    Some(Stage::Executed)
-                } else if state.registration_height.is_some() {
-                    Some(Stage::Registered)
-                } else {
-                    None
-                };
-                if let Some(stage) = stage {
-                    stages.push((id, stage));
-                }
-                if let Some(reward) = state.reward {
-                    match reward.paid() {
-                        Ok(Some(amount)) => {
-                            let cut = reward
-                                .payable_from_height
-                                .or(state.execution_height)
-                                .unwrap_or(height);
-                            rewards.push((id, amount, cut));
-                        }
-                        Ok(None) => {}
-                        Err(error) => tracing::warn!("cannot read reward of {id}: {error}"),
-                    }
-                } else if state.state == "pooled"
-                    && state.registration_height.is_none()
-                    && state.execution_height.is_none()
-                    && let Err(error) = self
-                        .hub
-                        .blocks
-                        .reject(
-                            &self.hub,
-                            block,
-                            id,
-                            BlockStatus::Expired,
-                            "not registered before the window closed".into(),
-                        )
-                        .await
-                {
-                    tracing::warn!("cannot close expired block {id}: {error:#}");
-                }
-            } else if let Err(error) = self
-                .hub
-                .blocks
-                .reject(
-                    &self.hub,
-                    block,
-                    id,
-                    BlockStatus::Expired,
-                    "the node does not know the block after its window closed".into(),
-                )
-                .await
+            if let Some(reason) = findings.note(id, state, height)
+                && let Err(error) = self
+                    .hub
+                    .blocks
+                    .reject(&self.hub, block, id, BlockStatus::Expired, reason.into())
+                    .await
             {
                 tracing::warn!("cannot close expired block {id}: {error:#}");
             }
         }
+        let expiry::Findings { stages, rewards } = findings;
         if !stages.is_empty()
             && let Err(error) = self.hub.blocks.record_stages(&self.hub, &stages).await
         {

@@ -3,6 +3,7 @@ use crate::{blocks::OpenBlock, chain::Hash384};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub const OPEN_PAGE: usize = 256;
+pub const EXPIRY_PAGE: usize = 256;
 pub const PAYLOAD_PAGE: usize = 16;
 pub(crate) const PAYLOAD_RETRY_MILLIS: u64 = 5_000;
 const RECENT_ID_WINDOW: i64 = 512;
@@ -19,26 +20,65 @@ pub fn open_page(
          INDEXED BY blocks_open_id WHERE status<2 AND id>?1 ORDER BY id LIMIT ?2",
     )?;
     query
-        .query_map(params![after, OPEN_PAGE as i64], |row| {
-            let text: String = row.get(1)?;
-            let hash =
-                Hash384::from_hex(&text).ok_or_else(|| invalid("invalid open block hash"))?;
-            let mode: i64 = row.get(2)?;
-            if !matches!(mode, 0 | 1) {
-                return Err(invalid("invalid open block mode"));
-            }
-            Ok((
-                hash,
-                OpenBlock {
-                    id: row.get(0)?,
-                    mode: crate::config::Mode::from_code(mode),
-                    miner: row.get(3)?,
-                    height: row.get(4)?,
-                    window_end: row.get(5)?,
-                    found_at: row.get(6)?,
-                    fee_bps: row.get(7)?,
-                },
-            ))
+        .query_map(params![after, OPEN_PAGE as i64], open_row)?
+        .collect()
+}
+
+fn open_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Hash384, OpenBlock)> {
+    let text: String = row.get(1)?;
+    let hash = Hash384::from_hex(&text).ok_or_else(|| invalid("invalid open block hash"))?;
+    let mode: i64 = row.get(2)?;
+    if !matches!(mode, 0 | 1) {
+        return Err(invalid("invalid open block mode"));
+    }
+    Ok((
+        hash,
+        OpenBlock {
+            id: row.get(0)?,
+            mode: crate::config::Mode::from_code(mode),
+            miner: row.get(3)?,
+            height: row.get(4)?,
+            window_end: row.get(5)?,
+            found_at: row.get(6)?,
+            fee_bps: row.get(7)?,
+        },
+    ))
+}
+
+pub(super) const EXPIRY_QUERY: &str =
+    "SELECT id,hash,mode,miner_id,height,window_end,found_at,fee_bps,progress FROM blocks
+     INDEXED BY blocks_submission WHERE status<2 AND window_end<?1 AND (window_end,id)>(?2,?3)
+     ORDER BY window_end,id LIMIT ?4";
+
+/// Rows with progress come back too, so a page never scans past its limit.
+pub fn expiry_page(
+    connection: &Connection,
+    before: u64,
+    after: (u64, i64),
+) -> rusqlite::Result<Vec<(Hash384, OpenBlock, bool)>> {
+    let before = i64::try_from(before).map_err(|_| invalid("invalid expiry height"))?;
+    let window = i64::try_from(after.0).map_err(|_| invalid("invalid expiry cursor"))?;
+    let mut query = connection.prepare_cached(EXPIRY_QUERY)?;
+    query
+        .query_map(
+            params![before, window, after.1, EXPIRY_PAGE as i64],
+            |row| {
+                let (hash, block) = open_row(row)?;
+                Ok((hash, block, row.get::<_, i64>(8)? == 0))
+            },
+        )?
+        .collect()
+}
+
+/// Which of `ids` the expiry written at `at` closed, for an unclear writer answer.
+pub fn expired_at(connection: &Connection, ids: &[i64], at: u64) -> rusqlite::Result<Vec<i64>> {
+    let mut query = connection.prepare_cached(
+        "SELECT id FROM blocks WHERE id IN (SELECT value FROM json_each(?1)) AND status=3
+         AND done_at=?2 ORDER BY id",
+    )?;
+    query
+        .query_map(params![id_list(ids), crate::db::int(at.into())], |row| {
+            row.get(0)
         })?
         .collect()
 }

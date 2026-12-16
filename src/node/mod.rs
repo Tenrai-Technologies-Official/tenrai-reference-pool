@@ -2,6 +2,8 @@ mod block_history;
 pub mod events;
 pub(crate) mod trust;
 
+pub(crate) use block_history::WindowQuery;
+
 use crate::{
     chain::Hash384,
     pow::template::{HEADER_BYTES, TemplateResponse, block_id},

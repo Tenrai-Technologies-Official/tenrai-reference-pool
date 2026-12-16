@@ -4,7 +4,7 @@ use crate::{
     config::Mode,
     console::Tally,
     db::{
-        BlockStatus, Op, Reader, Writer,
+        BlockStatus, ExpiredBlock, Op, Reader, Writer,
         accepted::{CommittedBlock, read},
         now_millis,
     },
@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -74,6 +74,70 @@ impl Blocks {
     }
     pub async fn page(&self, after: i64) -> Result<Vec<(Hash384, OpenBlock)>> {
         self.reader.read(move |c| read::open_page(c, after)).await
+    }
+    pub async fn expiry_page(
+        &self,
+        before: u64,
+        after: (u64, i64),
+    ) -> Result<Vec<(Hash384, OpenBlock, bool)>> {
+        self.reader
+            .read(move |c| read::expiry_page(c, before, after))
+            .await
+    }
+    pub async fn expire(
+        &self,
+        hub: &Hub,
+        rows: Vec<(Hash384, OpenBlock, &'static str)>,
+    ) -> Result<usize> {
+        let at = now_millis();
+        let batch = rows
+            .iter()
+            .map(|(hash, block, reason)| ExpiredBlock {
+                id: block.id,
+                hash: *hash,
+                height: block.height,
+                window_end: block.window_end,
+                reason,
+            })
+            .collect();
+        let closed = match hub
+            .writer
+            .call(|done| Op::BlocksExpired {
+                rows: batch,
+                at,
+                done,
+            })
+            .await
+        {
+            Ok(closed) => closed,
+            Err(error) => {
+                // A lost answer can follow a commit.
+                let ids = rows
+                    .iter()
+                    .map(|(_, block, _)| block.id)
+                    .collect::<Vec<_>>();
+                let closed = self
+                    .reader
+                    .read(move |c| read::expired_at(c, &ids, at))
+                    .await?;
+                if closed.is_empty() {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    "{} expired blocks closed despite an unclear answer: {error:#}",
+                    closed.len()
+                );
+                closed
+            }
+        };
+        let closed = closed.into_iter().collect::<HashSet<_>>();
+        for (hash, block, _) in &rows {
+            if closed.contains(&block.id) {
+                self.close(hash);
+                hub.stats.block_closed(block.mode, false);
+            }
+        }
+        Ok(closed.len())
     }
     /// Open blocks and their committed splits, read in one query slot.
     pub async fn open_with_splits(

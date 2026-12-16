@@ -858,3 +858,59 @@ fn open_blocks_are_counted_and_walked_through_their_one_partial_index() {
         );
     }
 }
+
+#[test]
+fn expired_work_is_walked_by_window_end_through_the_submission_index_without_a_sort() {
+    let c = memory();
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", read::EXPIRY_QUERY))
+        .unwrap()
+        .query_map([20, 0, 0, 256], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert!(
+        plan.iter().any(|row| row.contains("blocks_submission")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|row| row.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+    c.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<700)
+         INSERT INTO blocks(id,hash,mode,status,miner_id,worker_id,height,window_end,found_at,
+                            network_difficulty,round_work,fee_bps,progress)
+         SELECT n,printf('%096x',n),0,
+                CASE n%100 WHEN 1 THEN 2 WHEN 3 THEN 3 WHEN 5 THEN 4 ELSE n%2 END,1,1,
+                CASE WHEN n%10=9 THEN 995 ELSE 5+n%7 END,
+                CASE WHEN n%10=9 THEN 1000 ELSE 10+n%7 END,0,1,1,0,
+                CASE WHEN n%50=0 THEN 1 ELSE 0 END FROM seq;",
+    )
+    .unwrap();
+    for before in [17, 13] {
+        let mut expected = (1..=700_i64)
+            .filter(|n| !matches!(n % 100, 1 | 3 | 5) && n % 10 != 9 && 10 + n % 7 < before)
+            .map(|n| ((10 + n % 7) as u64, n))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        let mut walked = Vec::new();
+        let mut after = (0, 0);
+        loop {
+            let page = read::expiry_page(&c, before as u64, after).unwrap();
+            assert!(page.len() <= read::EXPIRY_PAGE);
+            let Some((_, last, _)) = page.last() else {
+                break;
+            };
+            after = (last.window_end, last.id);
+            for (hash, block, untouched) in page {
+                assert_eq!(hash.to_hex(), format!("{:096x}", block.id));
+                assert_eq!(untouched, block.id % 50 != 0);
+                assert_eq!(block.height + 5, block.window_end);
+                walked.push((block.window_end, block.id));
+            }
+        }
+        assert_eq!(walked, expected, "before {before}");
+    }
+    assert!(read::expiry_page(&c, 10, (0, 0)).unwrap().is_empty());
+}

@@ -33,6 +33,7 @@ impl Op {
             Self::BlockProgress { .. }
                 | Self::Shutdown(_)
                 | Self::BlockOutcome { .. }
+                | Self::BlocksExpired { .. }
                 | Self::Credit { .. }
                 | Self::BlockFound { .. }
                 | Self::AcceptWork { .. }
@@ -56,6 +57,7 @@ impl Op {
             self,
             Self::BlockProgress { .. }
                 | Self::BlockOutcome { .. }
+                | Self::BlocksExpired { .. }
                 | Self::Credit { .. }
                 | Self::PayoutCreate { .. }
                 | Self::PayoutAttempt { .. }
@@ -85,6 +87,7 @@ impl Op {
             Self::BlockOutcome { .. } if self.block_retry() => "block retry schedule",
             Self::BlockOutcome { .. } => "durable block outcome",
             Self::BlockState { .. } => "state",
+            Self::BlocksExpired { .. } => "expired blocks",
             Self::Credit { .. } => "credit",
             Self::CutHeight(_) => "cut height",
             Self::PayoutCreate { .. }
