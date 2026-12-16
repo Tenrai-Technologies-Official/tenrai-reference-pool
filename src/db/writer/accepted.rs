@@ -339,7 +339,7 @@ pub(super) fn outcome(
             status.code(),
             reason,
             done_at,
-            status == BlockStatus::Pending
+            matches!(status, BlockStatus::Pending | BlockStatus::Expired)
         ],
     )?;
     if changed == 1 {

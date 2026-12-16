@@ -191,3 +191,28 @@ fn an_expiry_is_a_durable_urgent_write() {
     assert!(op.durable() && op.urgent() && !op.flush_soon());
     assert_eq!(op.kind(), "expired blocks");
 }
+
+#[test]
+fn a_single_expiry_also_leaves_recorded_progress_open() {
+    let mut c = memory();
+    c.execute("UPDATE blocks SET progress=1 WHERE id=1", [])
+        .unwrap();
+    let outcome = |id, done| Op::BlockOutcome {
+        id,
+        retry_height: 0,
+        status: BlockStatus::Expired,
+        reason: Some("gone".into()),
+        at: 4_000,
+        done,
+    };
+    let (first, mut first_answer) = oneshot::channel();
+    let (second, mut second_answer) = oneshot::channel();
+    commit(
+        &mut c,
+        vec![outcome(1, first), outcome(2, second)],
+        &BlockIds::default(),
+    );
+    assert_eq!(first_answer.try_recv().unwrap(), Ok(false));
+    assert_eq!(second_answer.try_recv().unwrap(), Ok(true));
+    assert_eq!(&states(&c)[..2], [(1, 0, true), (2, 3, false)]);
+}
