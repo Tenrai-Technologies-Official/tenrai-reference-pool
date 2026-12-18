@@ -12,7 +12,10 @@ use sha3::{
     Shake256,
     digest::{ExtendableOutput, Update, XofReader},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone, Copy)]
 enum Scenario {
@@ -43,6 +46,8 @@ struct FixtureState {
     deferrals: bool,
     defer_sends: usize,
     available: &'static str,
+    /// Like the daemon's journal, a request ID stays bound to its first payment intent.
+    intents: HashMap<String, Value>,
 }
 
 struct Backend {
@@ -75,6 +80,7 @@ fn backend() -> Arc<Backend> {
             deferrals: false,
             defer_sends: 0,
             available: "10.00000000",
+            intents: HashMap::new(),
         }),
         signing,
         public_key,
@@ -279,11 +285,34 @@ async fn respond(State(backend): State<Arc<Backend>>, request: Request) -> Respo
             if closure {
                 state.closures.push(request["params"].clone());
             }
+            let params = &request["params"];
+            let conflict = method == "send_many"
+                && params["request_id"].as_str().is_some_and(|id| {
+                    let intent = json!([
+                        params["recipients"],
+                        params["fee"],
+                        params["subtract_fee"],
+                        params["max_fee"]
+                    ]);
+                    state
+                        .intents
+                        .entry(id.to_owned())
+                        .or_insert_with(|| intent.clone())
+                        != &intent
+                });
             if let Some((status, mut reply)) = fault {
                 if reply.get("id").is_none() {
                     reply["id"] = request["id"].clone();
                 }
                 (status, reply, height, false)
+            } else if conflict {
+                (
+                    StatusCode::OK,
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,
+                        "message":"the request ID already belongs to a different payment intent"}}),
+                    height,
+                    false,
+                )
             } else if let Some(transaction) = state.expired_unused.clone().filter(|_| closure) {
                 (
                     StatusCode::OK,
@@ -962,6 +991,75 @@ async fn a_round_a_node_sync_deferral_stopped_goes_on_once_that_payout_is_out() 
     unique.dedup();
     assert_eq!(requests.len(), 3);
     assert_eq!(unique.len(), 3, "no request was sent twice");
+    drop(payouts);
+    writer.join().unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn a_deferred_payout_goes_out_under_its_first_intent_when_the_longest_waiting_is_owed_less() {
+    let (backend, base, task) = serving().await;
+    {
+        let mut state = backend.state.lock().unwrap();
+        state.largest_output = "100.00000000";
+        state.deferrals = true;
+        state.defer_sends = 1;
+    }
+    let path = test_support::temp_path("payout-deferral-order").with_extension("sqlite");
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.batch_size = 2;
+    // Miner 1 has waited longer but is owed less, so waiting order and amount order differ.
+    let balances = [(1, 100_000_000, 1_000), (2, 300_000_000, 2_000)];
+    for (miner, ..) in balances {
+        payouts.writer.send(Op::Miner {
+            id: miner,
+            address: test_support::address((miner + 1) as u8),
+            at: 1,
+        });
+    }
+    payouts.writer.flush().await;
+    let connection = db::connect(&path, false).unwrap();
+    for (miner, amount, since) in balances {
+        connection
+            .execute(
+                "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(?1,?2,0,0,?2)",
+                (miner, amount),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO payable_since(miner_id,since) VALUES(?1,?2)",
+                (miner, since),
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    assert_eq!(payouts.round().await.unwrap(), Round::Deferred);
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].items.len(), 2);
+    assert!(backend.state.lock().unwrap().sends.is_empty());
+
+    // The retry reads the payout back from the database; the daemon refuses any other intent.
+    payouts.settle().await.unwrap();
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].status,
+        PayoutStatus::Sent,
+        "the wallet refused the retry as another payment intent"
+    );
+    assert_eq!(backend.state.lock().unwrap().sends.len(), 1);
+    for (miner, amount, _) in balances {
+        let balance = payouts
+            .reader
+            .read(move |connection| read::balance(connection, miner))
+            .await
+            .unwrap();
+        assert_eq!((balance.unpaid, balance.pending), (0, amount));
+    }
     drop(payouts);
     writer.join().unwrap();
     task.abort();

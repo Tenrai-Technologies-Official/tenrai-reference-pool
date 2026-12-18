@@ -476,7 +476,7 @@ fn attach_payout_items(
     connection: &Connection,
     payouts: &mut [OpenPayout],
 ) -> rusqlite::Result<()> {
-    // Keep the first send's order. Only the last amount may be reduced to fit.
+    // The order of the first send (see `Payouts::round`), so a retry repeats its intent.
     let mut items = connection.prepare(
         "SELECT i.miner_id, m.address, i.amount FROM payout_items i
          JOIN miners m ON m.id = i.miner_id WHERE i.payout_id = ?1

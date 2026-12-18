@@ -469,6 +469,8 @@ impl Payouts {
             {
                 return Ok(Round::Done);
             }
+            // A retry reads the items back in this order and must repeat the same intent.
+            items.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
             let recipients: Vec<(String, u64)> = items
                 .iter()
                 .map(|(_, address, amount)| (address.clone(), *amount))
