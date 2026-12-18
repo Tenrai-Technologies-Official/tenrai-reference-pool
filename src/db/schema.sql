@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS payouts (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS payouts_open ON payouts (status) WHERE status < 2;
+
+-- Since when each miner's unpaid balance has reached the payout minimum; the longest waiting go first.
+CREATE TABLE IF NOT EXISTS payable_since (
+  miner_id INTEGER PRIMARY KEY,
+  since INTEGER NOT NULL CHECK(typeof(since)='integer' AND since>=0)
+);
 CREATE INDEX IF NOT EXISTS payouts_open_id ON payouts (id) WHERE status < 2;
 
 CREATE TABLE IF NOT EXISTS payout_policies (

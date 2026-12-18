@@ -508,6 +508,18 @@ impl Wallet {
 
     /// Sum the largest unreserved outputs, up to `count`.
     pub async fn largest_outputs(&self, count: usize) -> Result<u64, WalletError> {
+        self.largest_amounts(count)
+            .await?
+            .iter()
+            .try_fold(0_u64, |total, amount| {
+                total.checked_add(*amount).ok_or_else(|| {
+                    WalletError::Answer("wallet output amount total overflows".into())
+                })
+            })
+    }
+
+    /// The `count` largest unreserved outputs, largest first.
+    pub async fn largest_amounts(&self, count: usize) -> Result<Vec<u64>, WalletError> {
         let document = self.call("outputs", json!({"largest":count})).await?;
         if document.get("snapshot_complete").and_then(Value::as_bool) != Some(true) {
             return Err(WalletError::Answer(
@@ -535,11 +547,8 @@ impl Wallet {
             amounts.push(atoms(amount)?);
         }
         amounts.sort_unstable_by(|a, b| b.cmp(a));
-        amounts.iter().take(count).try_fold(0_u64, |total, amount| {
-            total
-                .checked_add(*amount)
-                .ok_or_else(|| WalletError::Answer("wallet output amount total overflows".into()))
-        })
+        amounts.truncate(count);
+        Ok(amounts)
     }
 
     /// Merges the outputs of each wallet address into one; returns the transactions sent.

@@ -401,6 +401,7 @@ async fn serve_open(
                 heights: height,
                 shutdown: shutdown.clone(),
                 unresolved: Default::default(),
+                inputs: Default::default(),
             }
             .run(),
         );

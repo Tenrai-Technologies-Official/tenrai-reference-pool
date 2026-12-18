@@ -79,6 +79,8 @@ async fn service(path: &Path, base: Url, fresh: bool) -> (Payouts, std::thread::
             heights,
             shutdown,
             unresolved: Default::default(),
+            // The node's limit; these fixtures serve no transaction manifest to read it from.
+            inputs: std::sync::atomic::AtomicUsize::new(8),
         },
         thread,
     )

@@ -2,7 +2,7 @@ use super::*;
 
 fn database() -> Connection {
     let connection = Connection::open_in_memory().unwrap();
-    connection.execute_batch("CREATE TABLE balances(miner_id INTEGER PRIMARY KEY,unpaid INTEGER,pending INTEGER,paid TEXT,earned TEXT); CREATE TABLE earnings(miner_id INTEGER,day INTEGER,amount TEXT,blocks INTEGER); CREATE TABLE blocks(id INTEGER PRIMARY KEY,mode INTEGER,found_at INTEGER,reward INTEGER); CREATE TABLE payouts(status INTEGER); CREATE TABLE miners(id INTEGER PRIMARY KEY,address TEXT); CREATE TABLE payout_thresholds(miner_id INTEGER,atoms INTEGER);").unwrap();
+    connection.execute_batch("CREATE TABLE balances(miner_id INTEGER PRIMARY KEY,unpaid INTEGER,pending INTEGER,paid TEXT,earned TEXT); CREATE TABLE earnings(miner_id INTEGER,day INTEGER,amount TEXT,blocks INTEGER); CREATE TABLE blocks(id INTEGER PRIMARY KEY,mode INTEGER,found_at INTEGER,reward INTEGER); CREATE TABLE payouts(status INTEGER); CREATE TABLE miners(id INTEGER PRIMARY KEY,address TEXT); CREATE TABLE payout_thresholds(miner_id INTEGER,atoms INTEGER); CREATE TABLE payable_since(miner_id INTEGER PRIMARY KEY,since INTEGER);").unwrap();
     connection
 }
 fn figures(connection: &Connection) -> rusqlite::Result<Totals> {

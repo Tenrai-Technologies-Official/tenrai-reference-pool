@@ -173,7 +173,12 @@ pub(super) fn create_payout(
         }
     }
     transaction.execute_batch("SAVEPOINT payout")?;
-    let created = insert_payout(transaction, request_prefix, items, total, at, admission);
+    let created = insert_payout(transaction, request_prefix, items, total, at, admission).and_then(
+        |created| {
+            super::payable::forget(transaction, items.iter().map(|(miner, _)| *miner))?;
+            Ok(created)
+        },
+    );
     if created.is_ok() {
         transaction.execute_batch("RELEASE payout")?;
     } else {

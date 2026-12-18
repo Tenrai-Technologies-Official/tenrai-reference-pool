@@ -466,3 +466,86 @@ async fn background_reads_leave_the_request_readers_free() {
     reader.drain().await.unwrap();
     remove(&path);
 }
+
+async fn note_due(writer: &Writer, minimum: u64, at: u64) -> u64 {
+    writer
+        .call(|done| Op::PayableSince { minimum, at, done })
+        .await
+        .unwrap()
+}
+
+async fn waiting_since(reader: &Reader) -> Vec<(u32, u64)> {
+    reader
+        .read(|connection| {
+            connection
+                .prepare("SELECT miner_id, since FROM payable_since ORDER BY miner_id")?
+                .query_map([], |row| Ok((row.get(0)?, uint(row.get(1)?))))?
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+async fn payable_order(reader: &Reader, minimum: u64) -> Vec<u32> {
+    reader
+        .read(move |connection| read::payable(connection, minimum, 10))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(miner, ..)| miner)
+        .collect()
+}
+
+#[tokio::test]
+async fn payouts_go_to_the_longest_waiting_miner_first_and_survive_a_restart() {
+    let path = temp_path("db").with_extension("sqlite");
+    let (writer, reader, thread) = open(&path).unwrap();
+    setup(&writer).await;
+    let minimum = 250;
+    // Miner 2 reaches the minimum first, with the smaller balance; miner 1 later, with much more.
+    let id = found(&writer, 1).await;
+    credit(&writer, 10, id, vec![(2, 260)]).await;
+    assert_eq!(note_due(&writer, minimum, 1_000).await, 1);
+    let id = found(&writer, 2).await;
+    credit(&writer, 11, id, vec![(1, 900)]).await;
+    assert_eq!(note_due(&writer, minimum, 2_000).await, 1);
+    assert_eq!(
+        note_due(&writer, minimum, 2_500).await,
+        0,
+        "a second look keeps the first time"
+    );
+    assert_eq!(waiting_since(&reader).await, vec![(1, 2_000), (2, 1_000)]);
+    assert_eq!(
+        payable_order(&reader, minimum).await,
+        vec![2, 1],
+        "the longest waiting goes first, not the largest balance"
+    );
+
+    // A restart keeps the waiting times.
+    writer.shutdown().await.unwrap();
+    drop((writer, reader));
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    let (writer, reader, _) = open(&path).unwrap();
+    assert_eq!(waiting_since(&reader).await, vec![(1, 2_000), (2, 1_000)]);
+    assert_eq!(payable_order(&reader, minimum).await, vec![2, 1]);
+
+    // Paying miner 2 ends its wait; owed again later, it waits behind miner 1.
+    writer
+        .call(|done| Op::PayoutCreate {
+            request_prefix: "wait-".into(),
+            items: vec![(2, 260)],
+            admission: None,
+            at: 3_000,
+            done,
+        })
+        .await
+        .unwrap();
+    assert_eq!(waiting_since(&reader).await, vec![(1, 2_000)]);
+    let id = found(&writer, 3).await;
+    credit(&writer, 12, id, vec![(2, 300)]).await;
+    note_due(&writer, minimum, 4_000).await;
+    assert_eq!(payable_order(&reader, minimum).await, vec![1, 2]);
+    remove(&path);
+}

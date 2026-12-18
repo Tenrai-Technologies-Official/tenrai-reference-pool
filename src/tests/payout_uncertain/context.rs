@@ -39,6 +39,10 @@ struct FixtureState {
     largest_output: &'static str,
     closures: Vec<Value>,
     expired_unused: Option<String>,
+    /// The wallet offers preflight deferral and defers this many payment requests for node sync.
+    deferrals: bool,
+    defer_sends: usize,
+    available: &'static str,
 }
 
 struct Backend {
@@ -68,6 +72,9 @@ fn backend() -> Arc<Backend> {
             largest_output: "10.00000000",
             closures: Vec::new(),
             expired_unused: None,
+            deferrals: false,
+            defer_sends: 0,
+            available: "10.00000000",
         }),
         signing,
         public_key,
@@ -289,17 +296,30 @@ async fn respond(State(backend): State<Arc<Backend>>, request: Request) -> Respo
             } else {
                 let result = match method {
                     "status" => {
-                        json!({"network":"development","chain_id":test_support::CHAIN.to_hex(),
-                    "live":true,"outputs":2,"pending_sends":0,"durable_request_ids":true,"account":0,"request_archive_id":"69".repeat(32)})
+                        let mut status = json!({"network":"development","chain_id":test_support::CHAIN.to_hex(),
+                    "live":true,"outputs":2,"pending_sends":0,"durable_request_ids":true,"account":0,"request_archive_id":"69".repeat(32)});
+                        if state.deferrals {
+                            status["send_many_preflight_deferral"] = json!(true);
+                        }
+                        status
                     }
                     "balance" => {
-                        json!({"balance":"10.00000000","available":"10.00000000","outputs":2})
+                        json!({"balance":state.available,"available":state.available,"outputs":2})
                     }
                     "outputs" => {
                         json!({"snapshot_complete":true,"outputs":[{"amount":state.largest_output,"reserved":false}]})
                     }
                     "quote_send_many" => {
                         json!({"unsigned":true,"submitted":false,"fee":"0.00000010"})
+                    }
+                    "send_many"
+                        if state.defer_sends > 0
+                            && request["params"]["allow_preflight_deferral"] == true =>
+                    {
+                        state.defer_sends -= 1;
+                        json!({"outcome":"deferred","reason":"node_sync",
+                            "request_id":request["params"]["request_id"],"request_archive_id":"69".repeat(32),
+                            "account":0,"chain_id":test_support::CHAIN.to_hex()})
                     }
                     "send_many" => {
                         if request["params"]["dry_run"] != true {
@@ -873,6 +893,234 @@ async fn only_the_daemons_expired_unused_closure_of_the_recorded_transaction_ret
         task.abort();
         let _ = task.await;
     }
+}
+
+#[tokio::test]
+async fn a_round_a_node_sync_deferral_stopped_goes_on_once_that_payout_is_out() {
+    let (backend, base, task) = serving().await;
+    {
+        let mut state = backend.state.lock().unwrap();
+        state.largest_output = "100.00000000";
+        state.deferrals = true;
+        state.defer_sends = 1;
+    }
+    let path = test_support::temp_path("payout-round-deferral").with_extension("sqlite");
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.batches = 3;
+    let balances = [(1, 300_000_000), (2, 200_000_000), (3, 100_000_000)];
+    for (miner, _) in balances {
+        payouts.writer.send(Op::Miner {
+            id: miner,
+            address: test_support::address((miner + 1) as u8),
+            at: 1,
+        });
+    }
+    payouts.writer.flush().await;
+    let connection = db::connect(&path, false).unwrap();
+    for (miner, amount) in balances {
+        connection
+            .execute(
+                "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(?1,?2,0,0,?2)",
+                (miner, amount),
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    // The first payout of the round is deferred for node sync: it stays prepared, the round stops after it.
+    assert_eq!(payouts.round().await.unwrap(), Round::Deferred);
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, PayoutStatus::Prepared);
+    assert!(backend.state.lock().unwrap().sends.is_empty());
+
+    // The next check sends it under its own request id; the round then goes on with the miners it left.
+    payouts.settle().await.unwrap();
+    assert!(
+        !payouts
+            .reader
+            .read(read::has_sendable_prepared_payouts)
+            .await
+            .unwrap()
+    );
+    assert_eq!(payouts.round().await.unwrap(), Round::Done);
+    let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut paid: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.status, PayoutStatus::Sent);
+            assert_eq!(row.items.len(), 1);
+            (row.items[0].0, row.items[0].2)
+        })
+        .collect();
+    paid.sort_unstable();
+    assert_eq!(paid, balances, "every miner once, with exactly its balance");
+    let requests = backend.state.lock().unwrap().sends.clone();
+    let mut unique = requests.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(unique.len(), 3, "no request was sent twice");
+    drop(payouts);
+    writer.join().unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+/// High load over many rounds: 250 miners, each with its own address, earn between rounds; a node-sync deferral
+/// hits every third round, payouts are finalized as they come and the pool restarts halfway. Every atom earned is
+/// paid exactly once, to its own miner.
+#[tokio::test]
+async fn many_rounds_with_deferrals_and_a_restart_pay_every_earned_atom_exactly_once() {
+    const MINERS: u32 = 250;
+    let (backend, base, task) = serving().await;
+    {
+        let mut state = backend.state.lock().unwrap();
+        state.largest_output = "1000000.00000000";
+        state.available = "1000000.00000000";
+        state.deferrals = true;
+    }
+    scenario(&backend, Scenario::Finalized);
+    let path = test_support::temp_path("payout-many-rounds").with_extension("sqlite");
+    let (mut payouts, mut writer) = service(&path, base.clone(), false).await;
+    for miner in 1..=MINERS {
+        payouts.writer.send(Op::Miner {
+            id: miner,
+            address: test_support::address((miner % 250 + 2) as u8),
+            at: 1,
+        });
+    }
+    payouts.writer.flush().await;
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut earned = std::collections::BTreeMap::<u32, u64>::new();
+    for step in 0..40 {
+        let connection = db::connect(&path, false).unwrap();
+        for _ in 0..30 {
+            let miner = (next() % u64::from(MINERS)) as u32 + 1;
+            let amount = (next() % 500 + 1) * 1_000_000;
+            connection
+                .execute(
+                    "INSERT INTO balances(miner_id,unpaid,pending,paid,earned) VALUES(?1,?2,0,'0',CAST(?2 AS TEXT))
+                     ON CONFLICT(miner_id) DO UPDATE SET unpaid=unpaid+?2,
+                     earned=CAST(CAST(earned AS INTEGER)+?2 AS TEXT)",
+                    (miner, amount as i64),
+                )
+                .unwrap();
+            *earned.entry(miner).or_default() += amount;
+        }
+        drop(connection);
+        backend.state.lock().unwrap().defer_sends = usize::from(step % 3 == 0);
+        payouts.settings.batches = 7;
+        payouts.settings.batch_size = 7;
+        payouts.settle().await.unwrap();
+        let at = now_millis();
+        payouts
+            .writer
+            .call(|done| Op::PayableSince {
+                minimum: ANY,
+                at,
+                done,
+            })
+            .await
+            .unwrap();
+        payouts.round().await.unwrap();
+        if step == 20 {
+            drop(payouts);
+            writer.join().unwrap();
+            (payouts, writer) = service(&path, base.clone(), false).await;
+        }
+    }
+    backend.state.lock().unwrap().defer_sends = 0;
+    payouts.settings.batches = 7;
+    payouts.settings.batch_size = 7;
+    for _ in 0..40 {
+        payouts.settle().await.unwrap();
+        payouts.round().await.unwrap();
+        let open = payouts.reader.read(read::open_payouts).await.unwrap();
+        let owed = payouts.reader.read(read::payout_reserve).await.unwrap();
+        if open.is_empty() && owed == 0 {
+            break;
+        }
+    }
+    assert!(
+        payouts
+            .reader
+            .read(read::open_payouts)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(payouts.reader.read(read::payout_reserve).await.unwrap(), 0);
+
+    let connection = db::connect(&path, false).unwrap();
+    let mut by_miner = std::collections::BTreeMap::<u32, u64>::new();
+    let mut statement = connection
+        .prepare("SELECT i.miner_id, i.amount FROM payout_items i JOIN payouts p ON p.id=i.payout_id WHERE p.status=?1")
+        .unwrap();
+    let rows = statement
+        .query_map([PayoutStatus::Paid.code()], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    for row in rows {
+        let (miner, amount) = row.unwrap();
+        *by_miner.entry(miner).or_default() += amount as u64;
+    }
+    assert_eq!(
+        by_miner, earned,
+        "every miner was paid exactly what it earned"
+    );
+    let open: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM balances WHERE unpaid<>0 OR pending<>0 OR paid<>earned",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0, "no balance is left open or counted twice");
+    let mismatched: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM payouts p WHERE total <> (SELECT SUM(amount) FROM payout_items i WHERE i.payout_id=p.id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mismatched, 0, "every payout total is the sum of its items");
+    let paid_payouts: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM payouts WHERE status=?1",
+            [PayoutStatus::Paid.code()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(statement);
+    drop(connection);
+    let sends = backend.state.lock().unwrap().sends.clone();
+    let mut unique = sends.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        sends.len(),
+        "no payment request reached the wallet twice"
+    );
+    assert_eq!(
+        sends.len() as i64,
+        paid_payouts,
+        "every paid payout was sent once, and only those"
+    );
+    assert!(sends.len() > 40, "many rounds paid many payouts");
+    drop(payouts);
+    writer.join().unwrap();
+    task.abort();
+    let _ = task.await;
 }
 
 #[path = "bounds.rs"]

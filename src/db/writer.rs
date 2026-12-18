@@ -220,6 +220,12 @@ pub enum Op {
         key: &'static str,
         value: String,
     },
+    /// Notes since when each miner has been due a payout; answers the rows it changed.
+    PayableSince {
+        minimum: u64,
+        at: u64,
+        done: oneshot::Sender<Result<u64, String>>,
+    },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -989,6 +995,10 @@ fn apply(
             replies.push(answer(done, removed));
         }
         Op::Setting { key, value } => put_setting(transaction, key, &value)?,
+        Op::PayableSince { minimum, at, done } => {
+            let changed = payable::note(transaction, minimum, at)?;
+            replies.push(answer(done, changed));
+        }
         Op::Shutdown(done) | Op::Flush(done) => replies.push(Box::new(move |_| {
             let _ = done.send(());
         })),
@@ -1028,6 +1038,7 @@ mod expiry_tests;
 #[cfg(test)]
 mod gathering_tests;
 mod op;
+mod payable;
 #[cfg(test)]
 mod replay_tests;
 

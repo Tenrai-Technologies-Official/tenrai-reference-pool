@@ -101,6 +101,7 @@ impl Op {
             Self::Prune { .. } => "prune",
             Self::TrimBlocks { .. } => "trim",
             Self::Setting { .. } => "setting",
+            Self::PayableSince { .. } => "payable since",
             Self::Flush(_) => "flush",
             Self::Shutdown(_) => "shutdown",
         }

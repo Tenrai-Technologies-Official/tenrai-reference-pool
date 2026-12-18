@@ -11,7 +11,10 @@ use crate::{
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -23,6 +26,20 @@ use tokio::{
 const VALIDITY_GRACE: u64 = 4;
 /// Fee reserve before an unsigned quote is available.
 const FEE_RESERVE: u64 = 1_000_000;
+/// No new compound starts this long before a round, at most a quarter of the interval.
+const QUIET_BEFORE_ROUND: Duration = Duration::from_secs(180);
+/// The largest outputs read to size what merging keeps for payouts.
+const RESERVE_SCAN: usize = 256;
+/// Since when miners are due is noted before every round and otherwise this often.
+const PAYABLE_NOTE_EVERY: Duration = Duration::from_secs(60);
+
+/// How a payout round ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Round {
+    Done,
+    /// A payout the wallet deferred before submission stopped it; the rest of the round waits for that payout.
+    Deferred,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Sending {
@@ -108,6 +125,8 @@ pub struct Payouts {
     pub shutdown: watch::Receiver<bool>,
     /// Suppress repeated review logs for the same payout.
     pub unresolved: Mutex<ReviewState>,
+    /// Inputs one transaction may spend, read from the node once; every round refreshes it.
+    pub inputs: AtomicUsize,
 }
 
 impl Payouts {
@@ -119,6 +138,9 @@ impl Payouts {
         compounding.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut shutdown = self.shutdown.clone();
         let mut next_round = Instant::now() + every;
+        // A round a deferred payout stopped goes on once that payout has gone out.
+        let mut deferred: Option<Instant> = None;
+        let mut noted: Option<Instant> = None;
         let mut checked = self.checked;
         loop {
             let compound = tokio::select! {
@@ -129,7 +151,14 @@ impl Payouts {
             };
             if compound {
                 if checked && self.settings.compound_above > 0 {
-                    self.compound().await;
+                    let quiet = self.settings.enabled
+                        && compound_quiet(
+                            Instant::now(),
+                            next_round,
+                            deferred,
+                            self.settings.interval,
+                        );
+                    self.compound(quiet).await;
                 }
                 continue;
             }
@@ -151,10 +180,42 @@ impl Payouts {
                 tracing::warn!("cannot check open payouts: {error:#}");
                 continue;
             }
-            if self.settings.enabled && Instant::now() >= next_round {
-                next_round = Instant::now() + self.settings.interval;
-                if let Err(error) = self.round().await {
-                    tracing::warn!("payout round stopped: {error:#}");
+            let due = Instant::now() >= next_round;
+            // The deferred payout has gone out, or was closed: the round goes on with the miners it left.
+            let resume = deferred.is_some()
+                && !self
+                    .reader
+                    .read(read::has_sendable_prepared_payouts)
+                    .await
+                    .unwrap_or(true);
+            if self.settings.enabled
+                && (due || resume || noted.is_none_or(|at| at.elapsed() >= PAYABLE_NOTE_EVERY))
+            {
+                let (minimum, at) = (self.settings.minimum, now_millis());
+                match self
+                    .writer
+                    .call(|done| Op::PayableSince { minimum, at, done })
+                    .await
+                {
+                    Ok(_) => noted = Some(Instant::now()),
+                    Err(error) => {
+                        tracing::debug!("cannot note since when miners are due: {error:#}")
+                    }
+                }
+            }
+            if self.settings.enabled && (due || resume) {
+                if due {
+                    next_round = Instant::now() + self.settings.interval;
+                }
+                match self.round().await {
+                    Ok(Round::Done) => deferred = None,
+                    Ok(Round::Deferred) => {
+                        deferred.get_or_insert_with(Instant::now);
+                    }
+                    Err(error) => {
+                        deferred = None;
+                        tracing::warn!("payout round stopped: {error:#}");
+                    }
                 }
             }
         }
@@ -261,8 +322,8 @@ impl Payouts {
         Ok(usize::from(prepared))
     }
 
-    /// Pay the largest balances within the available output budget.
-    async fn round(&self) -> Result<()> {
+    /// Pay the longest waiting balances within the available output budget.
+    async fn round(&self) -> Result<Round> {
         if let Ok(mut review) = self.unresolved.lock() {
             review.liquidity_goal = None;
         }
@@ -273,6 +334,7 @@ impl Payouts {
             .context("cannot read the node's transaction limits")?
             .transaction_limits;
         let inputs = limits.max_inputs as usize;
+        self.inputs.store(inputs, Ordering::Relaxed);
         let size = self
             .settings
             .batch_size
@@ -283,7 +345,7 @@ impl Payouts {
         for sent in 0..self.settings.batches {
             // A stopping pool starts no new payout.
             if *self.shutdown.borrow() {
-                return Ok(());
+                return Ok(Round::Done);
             }
             let payable = self
                 .reader
@@ -301,7 +363,7 @@ impl Payouts {
                 );
             }
             if payable.is_empty() {
-                return Ok(());
+                return Ok(Round::Done);
             }
             payable.sort_by_key(|item| paid.contains(&item.0));
             let batch = &payable[..payable.len().min(size)];
@@ -332,7 +394,7 @@ impl Payouts {
                 })
                 .await?
             else {
-                return Ok(());
+                return Ok(Round::Done);
             };
             let largest = self.wallet.largest_outputs(inputs).await.ok();
             let budget = available.saturating_sub(parked);
@@ -369,18 +431,18 @@ impl Payouts {
                         format_trai(available)
                     );
                 }
-                return Ok(());
+                return Ok(Round::Done);
             }
             let fee = match self.quote(&items, subtract).await {
                 Some(fee) => fee,
-                None => return Ok(()),
+                None => return Ok(Round::Done),
             };
             if self.settings.fee_max.is_some_and(|max| fee > max) {
                 tracing::warn!(
                     "a payout would cost {} TRAI, above --payout-fee-max; trying again next round",
                     format_trai(fee)
                 );
-                return Ok(());
+                return Ok(Round::Done);
             }
             admission.policy.maximum_fee = self.settings.fee_max.unwrap_or(if durable_deferral {
                 fee.max(FEE_RESERVE)
@@ -395,7 +457,7 @@ impl Payouts {
                     self.settings.minimum,
                 );
                 if items.is_empty() {
-                    return Ok(());
+                    return Ok(Round::Done);
                 }
             }
             if self
@@ -405,7 +467,7 @@ impl Payouts {
                 .0
                 != admission.scope
             {
-                return Ok(());
+                return Ok(Round::Done);
             }
             let recipients: Vec<(String, u64)> = items
                 .iter()
@@ -428,11 +490,21 @@ impl Payouts {
                 })
                 .await?;
             if self.send(id, &request_id, &recipients, &miners).await != Sending::Sent {
-                return Ok(());
+                // A payout deferred before submission stays prepared; the round goes on once it has gone out.
+                let deferred = self
+                    .reader
+                    .read(move |connection| read::preflight_deferred(connection, id))
+                    .await
+                    .unwrap_or(false);
+                return Ok(if deferred {
+                    Round::Deferred
+                } else {
+                    Round::Done
+                });
             }
             paid.extend(miners);
         }
-        Ok(())
+        Ok(Round::Done)
     }
 
     fn remember_liquidity_goal<'a>(
@@ -490,7 +562,7 @@ impl Payouts {
             Ok(fee) => Some(fee),
             Err(error) => {
                 tracing::warn!("the wallet daemon cannot plan a payout yet: {error}");
-                self.compound().await;
+                self.compound(false).await;
                 None
             }
         }
@@ -861,7 +933,15 @@ impl Payouts {
     }
 
     /// Prioritize payout liquidity within the open compound limit.
-    async fn compound(&self) {
+    async fn compound(&self, quiet: bool) {
+        // Around a round only the compounding a deferred payout asked the wallet for goes ahead.
+        let asked = self
+            .unresolved
+            .lock()
+            .is_ok_and(|review| review.compound_requested);
+        if quiet && !asked {
+            return;
+        }
         let status = match self.wallet.status().await {
             Ok(status) => status,
             Err(error) => {
@@ -899,6 +979,9 @@ impl Payouts {
                 tracing::debug!("cannot check payout priority: {error:#}");
                 return;
             }
+        }
+        if quiet {
+            return;
         }
         let crowded = outputs > self.settings.compound_above;
         let smallest_first = crowded && status.compound_smallest_first;
@@ -981,13 +1064,24 @@ impl Payouts {
         }
     }
 
-    /// Merges small outputs while reserving one wave for payouts.
+    /// Merges small outputs while reserving one wave for payouts and the largest outputs for what miners are owed.
     async fn merge_smallest(&self, outputs: u64, open: u64, status: &Status) {
         let limit = self.compounds_open_limit();
         let limit = limit - GOAL_WAVE.min(limit / 2);
         if !status.compound_open_limit || open >= limit {
             return;
         }
+        let room = match self.merge_room(outputs, status).await {
+            Ok(room) => room,
+            Err(error) => {
+                tracing::debug!("cannot size the outputs kept for payouts: {error:#}");
+                return;
+            }
+        };
+        if room == 0 {
+            return;
+        }
+        let limit = limit.min(open.saturating_add(room));
         match self
             .wallet
             .compound(&self.settings.fee, Some(limit), None, true)
@@ -1003,6 +1097,38 @@ impl Payouts {
             }
             Err(error) => tracing::debug!("cannot compound: {error}"),
         }
+    }
+
+    /// Compound transactions smallest-first merging may still add without reaching the largest outputs, which stay
+    /// for everything miners are owed (twice over, for what they earn until the next round) and for one payout each.
+    async fn merge_room(&self, outputs: u64, status: &Status) -> Result<u64> {
+        let inputs = self.input_limit().await? as u64;
+        let owed = self.reader.read(read::payout_reserve).await?;
+        let largest = self.wallet.largest_amounts(RESERVE_SCAN).await?;
+        let keep = reserve_count(&largest, owed.saturating_mul(2), self.settings.batches);
+        Ok(merge_room(
+            outputs,
+            status.pending_sends,
+            inputs,
+            keep as u64,
+        ))
+    }
+
+    /// Inputs one transaction may spend, read from the node once; every round refreshes it.
+    async fn input_limit(&self) -> Result<usize> {
+        let known = self.inputs.load(Ordering::Relaxed);
+        if known > 0 {
+            return Ok(known);
+        }
+        let inputs = self
+            .node
+            .transaction_manifest()
+            .await
+            .context("cannot read the node's transaction limits")?
+            .transaction_limits
+            .max_inputs as usize;
+        self.inputs.store(inputs, Ordering::Relaxed);
+        Ok(inputs)
     }
 
     /// Prepares payout liquidity once this goal's pending wave settles.
@@ -1159,7 +1285,48 @@ pub fn payable_to(
     (payable, refused)
 }
 
-/// Fill the batch in balance order, allowing a partial last payment.
+/// No compound starts within three minutes or a quarter interval of `round`.
+pub fn quiet(now: Instant, round: Instant, interval: Duration) -> bool {
+    let window = QUIET_BEFORE_ROUND.min(interval / 4);
+    now + window >= round && now <= round + window
+}
+
+/// Quiet before the next round, and after a round a deferred payout stopped while it waits for that payout, as long
+/// as the same window: `next_round` moves on when a round starts, so its own window no longer covers that round.
+pub fn compound_quiet(
+    now: Instant,
+    next_round: Instant,
+    deferred: Option<Instant>,
+    interval: Duration,
+) -> bool {
+    quiet(now, next_round, interval) || deferred.is_some_and(|since| quiet(now, since, interval))
+}
+
+/// How many of the largest outputs (`largest`, largest first) merging leaves alone: enough to cover `reserve`, and
+/// at least one for each payout of a round, since a payout's change is spendable only once it is final.
+pub fn reserve_count(largest: &[u64], reserve: u64, payouts: usize) -> usize {
+    let mut kept = 0_u64;
+    let mut count = 0;
+    for amount in largest {
+        if kept >= reserve && count >= payouts {
+            break;
+        }
+        kept = kept.saturating_add(*amount);
+        count += 1;
+    }
+    count
+}
+
+/// Compound transactions smallest-first merging may add: the outputs beyond the `keep` largest, counting every input
+/// a pending send may hold as taken, `inputs` to a transaction.
+pub fn merge_room(outputs: u64, pending_sends: u64, inputs: u64, keep: u64) -> u64 {
+    outputs
+        .saturating_sub(pending_sends.saturating_mul(inputs))
+        .saturating_sub(keep)
+        / inputs.max(1)
+}
+
+/// Fill the batch in the order given, the longest waiting first, allowing a partial last payment.
 pub fn fit(batch: &[(u32, String, u64)], room: u64, minimum: u64) -> Vec<(u32, String, u64)> {
     let mut left = room;
     let mut items = Vec::new();

@@ -499,7 +499,7 @@ async fn compound_throttle_counts_executable_transactions_with_legacy_fallback()
             state.supports_compound_limit = supports_limit;
             state.calls.clear();
         }
-        payouts.compound().await;
+        payouts.compound(false).await;
         let state = daemon.lock().unwrap();
         let expected = if starts_wave {
             vec!["status", "compound"]
@@ -551,7 +551,7 @@ async fn assert_safe_deferral_retry(reason: &'static str) {
     );
     assert_eq!(effects(&journal), 0);
     assert_reserved(&payouts, id, &request_id).await;
-    payouts.compound().await;
+    payouts.compound(false).await;
     assert!(
         !daemon
             .lock()
@@ -561,8 +561,8 @@ async fn assert_safe_deferral_retry(reason: &'static str) {
             .any(|call| call["method"] == "compound")
     );
     daemon.lock().unwrap().compounds_open = Some(0);
-    payouts.compound().await;
-    payouts.compound().await;
+    payouts.compound(false).await;
+    payouts.compound(false).await;
     let compounds = daemon
         .lock()
         .unwrap()
@@ -1089,15 +1089,15 @@ async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded(
         Some(1_096 * ATOMS),
         &scope,
     );
-    payouts.compound().await;
+    payouts.compound(false).await;
     {
         let mut state = daemon.lock().unwrap();
         assert_eq!(state.calls.len(), 1);
         assert_eq!(state.calls[0]["method"], "status");
         state.executable_compounds_open = Some(0);
     }
-    payouts.compound().await;
-    payouts.compound().await;
+    payouts.compound(false).await;
+    payouts.compound(false).await;
     {
         let mut state = daemon.lock().unwrap();
         let compounds = state
@@ -1121,7 +1121,7 @@ async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded(
         state.largest_output = Some(format_trai(62_000 * ATOMS + FEE_RESERVE));
         state.calls.clear();
     }
-    payouts.compound().await;
+    payouts.compound(false).await;
     {
         let mut state = daemon.lock().unwrap();
         assert_eq!(state.calls.len(), 2);
@@ -1130,7 +1130,7 @@ async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded(
         state.targeted_compound_has_work = false;
         state.calls.clear();
     }
-    payouts.compound().await;
+    payouts.compound(false).await;
     {
         let state = daemon.lock().unwrap();
         let compounds = state
@@ -1157,7 +1157,7 @@ async fn large_payouts_get_largest_input_merges_even_when_the_wallet_is_crowded(
         state.targeted_compound_has_work = true;
         state.calls.clear();
     }
-    payouts.compound().await;
+    payouts.compound(false).await;
     {
         let state = daemon.lock().unwrap();
         let compounds = state
@@ -1228,7 +1228,7 @@ async fn a_payout_waiting_for_recovery_does_not_hold_back_compounding() {
             Sending::Unknown
         );
     }
-    payouts.compound().await;
+    payouts.compound(false).await;
     let compounds = daemon
         .lock()
         .unwrap()
@@ -1314,7 +1314,7 @@ async fn a_crowded_wallet_merges_its_smallest_outputs_beside_an_open_payout_wave
         Some(1_096 * ATOMS),
         &scope,
     );
-    payouts.compound().await;
+    payouts.compound(false).await;
     let compounds = compound_calls(&daemon);
     assert_eq!(
         compounds.len(),
@@ -1335,7 +1335,7 @@ async fn a_crowded_wallet_merges_its_smallest_outputs_beside_an_open_payout_wave
             .extend((0..127).map(|id| (format!("{id:096x}"), false, 0)));
         state.calls.clear();
     }
-    payouts.compound().await;
+    payouts.compound(false).await;
     assert!(
         compound_calls(&daemon).is_empty(),
         "nothing more at the open limit"
@@ -1353,13 +1353,13 @@ async fn payouts_short_of_large_outputs_merge_the_largest_first_even_when_crowde
         crowded_smallest_first("largest-when-short").await;
     daemon.lock().unwrap().executable_compounds_open = Some(0);
     payouts.unresolved.lock().unwrap().compound_requested = true;
-    payouts.compound().await;
+    payouts.compound(false).await;
     let compounds = compound_calls(&daemon);
     assert_eq!(compounds.len(), 1);
     assert!(compounds[0]["params"].get("smallest_first").is_none());
     assert!(compounds[0]["params"].get("payout_amount").is_none());
     daemon.lock().unwrap().calls.clear();
-    payouts.compound().await;
+    payouts.compound(false).await;
     let compounds = compound_calls(&daemon);
     assert_eq!(
         compounds.len(),
@@ -1383,7 +1383,7 @@ async fn a_wallet_below_the_compound_threshold_merges_nothing() {
         state.outputs = 1_000;
         state.executable_compounds_open = Some(0);
     }
-    payouts.compound().await;
+    payouts.compound(false).await;
     assert!(compound_calls(&daemon).is_empty());
     assert_eq!(effects(&journal), 0);
     drop(payouts);
@@ -1398,7 +1398,7 @@ async fn a_single_available_compound_slot_can_merge_small_inputs() {
         crowded_smallest_first("smallest-single-slot").await;
     payouts.settings.compound_open = 1;
     daemon.lock().unwrap().executable_compounds_open = Some(0);
-    payouts.compound().await;
+    payouts.compound(false).await;
     let compounds = compound_calls(&daemon);
     assert_eq!(compounds.len(), 1);
     assert_eq!(compounds[0]["params"]["smallest_first"], true);
@@ -1435,7 +1435,7 @@ async fn payout_waves_keep_their_turn_while_merging_never_lets_the_open_count_fa
         &scope,
     );
     for _ in 0..40 {
-        payouts.compound().await;
+        payouts.compound(false).await;
         let mut state = daemon.lock().unwrap();
         assert!(
             state.tracked.len() <= 128,
@@ -1469,4 +1469,108 @@ async fn payout_waves_keep_their_turn_while_merging_never_lets_the_open_count_fa
     writer.join().unwrap();
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn merging_leaves_the_largest_outputs_to_what_miners_are_owed() {
+    let path = test_support::temp_path("merge-reserve").with_extension("sqlite");
+    let journal = test_support::temp_path("merge-reserve").with_extension("journal.sqlite");
+    let (base, daemon, server) = serving_archive(&path, &journal).await;
+    {
+        let mut state = daemon.lock().unwrap();
+        state.supports_compound_limit = true;
+        state.supports_payout_compound = true;
+        state.supports_smallest_first = true;
+        state.outputs = 1_100;
+        state.pending_sends = 120;
+        state.executable_compounds_open = Some(10);
+        state.largest_output = Some("500.00000000".into());
+    }
+    let (mut payouts, writer) = service(&path, base, false).await;
+    payouts.settings.compound_above = 1_000;
+    payouts.settings.compound_open = 128;
+    payouts.compound(false).await;
+    let compounds = compound_calls(&daemon);
+    assert_eq!(compounds.len(), 1);
+    assert_eq!(compounds[0]["params"]["smallest_first"], true);
+    assert_eq!(
+        compounds[0]["params"]["max_open_transactions"],
+        10 + 17,
+        "1,100 outputs, 120 pending sends of up to 8 inputs and the largest output kept: 17 more compounds"
+    );
+    {
+        let mut state = daemon.lock().unwrap();
+        state.pending_sends = 137;
+        state.calls.clear();
+    }
+    payouts.compound(false).await;
+    assert!(
+        compound_calls(&daemon).is_empty(),
+        "pending sends that may hold every other output leave merging no room"
+    );
+    {
+        let mut state = daemon.lock().unwrap();
+        state.pending_sends = 0;
+        state.calls.clear();
+    }
+    payouts.compound(true).await;
+    assert!(
+        daemon.lock().unwrap().calls.is_empty(),
+        "nothing merges near a round"
+    );
+    assert_eq!(effects(&journal), 0);
+    drop(payouts);
+    writer.join().unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn near_a_round_only_the_compounding_a_deferred_payout_asked_for_goes_ahead() {
+    for reason in ["node_sync", "compound_needed"] {
+        let path = test_support::temp_path("quiet-deferral").with_extension("sqlite");
+        let journal = test_support::temp_path("quiet-deferral").with_extension("journal.sqlite");
+        let (base, daemon, server) = serving_archive(&path, &journal).await;
+        {
+            let mut state = daemon.lock().unwrap();
+            state.supports_deferral = true;
+            state.supports_compound_limit = true;
+            state.supports_payout_compound = true;
+            state.supports_smallest_first = true;
+            state.preflight = Some(Preflight::Valid(reason));
+            state.outputs = 5_000;
+        }
+        let (mut payouts, writer) = service(&path, base, true).await;
+        payouts.settings.compound_above = 64;
+        payouts.settings.compound_open = 128;
+        let rows = payouts.reader.read(read::open_payouts).await.unwrap();
+        let (id, request_id) = (rows[0].id, rows[0].request_id.clone());
+        let recipients = [(test_support::address(2), RESERVED)];
+        assert_eq!(
+            payouts.send(id, &request_id, &recipients, &[1]).await,
+            Sending::Unknown
+        );
+        daemon.lock().unwrap().calls.clear();
+        payouts.compound(true).await;
+        let compounds = compound_calls(&daemon);
+        if reason == "compound_needed" {
+            assert_eq!(
+                compounds.len(),
+                1,
+                "a payout that needs compounding gets it"
+            );
+            assert!(compounds[0]["params"]["payout_amount"].is_string());
+        } else {
+            assert!(
+                daemon.lock().unwrap().calls.is_empty(),
+                "a payout deferred for node sync keeps every output free"
+            );
+        }
+        assert_reserved(&payouts, id, &request_id).await;
+        assert_eq!(effects(&journal), 0);
+        drop(payouts);
+        writer.join().unwrap();
+        server.abort();
+        let _ = server.await;
+    }
 }

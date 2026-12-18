@@ -229,6 +229,29 @@ pub fn has_prepared_payouts(connection: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Not yet attempted, or deferred before submission.
+/// Whether the wallet deferred this payout before it was submitted.
+pub fn preflight_deferred(connection: &Connection, id: i64) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM payout_preflight_deferrals WHERE payout_id=?1)",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+/// What the wallet keeps ready for miners: every unpaid balance and every payout not yet handed to the wallet.
+pub fn payout_reserve(connection: &Connection) -> rusqlite::Result<u64> {
+    let (unpaid, prepared): (i64, i64) = connection.query_row(
+        "SELECT (SELECT COALESCE(SUM(unpaid), 0) FROM balances WHERE unpaid > 0),
+                (SELECT COALESCE(SUM(total), 0) FROM payouts INDEXED BY payouts_open
+                 WHERE status < 2 AND status = ?1)",
+        [PayoutStatus::Prepared.code()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    uint(unpaid)
+        .checked_add(uint(prepared))
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName("the payout reserve overflows".into()))
+}
+
 pub fn has_sendable_prepared_payouts(connection: &Connection) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM payouts p INDEXED BY payouts_open
@@ -469,7 +492,8 @@ fn attach_payout_items(
     Ok(())
 }
 
-/// Balances of at least `minimum`, largest first.
+/// Balances of at least `minimum`, the longest waiting first. A balance not yet noted in `payable_since` follows the
+/// noted ones, largest first.
 pub fn payable(
     connection: &Connection,
     minimum: u64,
@@ -477,7 +501,8 @@ pub fn payable(
 ) -> rusqlite::Result<Vec<(u32, String, u64)>> {
     let mut statement = connection.prepare(
         "SELECT b.miner_id, m.address, b.unpaid FROM balances b JOIN miners m ON m.id = b.miner_id
-         WHERE b.unpaid >= ?1 ORDER BY b.unpaid DESC, b.miner_id LIMIT ?2",
+         LEFT JOIN payable_since s ON s.miner_id = b.miner_id
+         WHERE b.unpaid >= ?1 ORDER BY s.since IS NULL, s.since, b.unpaid DESC, b.miner_id LIMIT ?2",
     )?;
     statement
         .query_map(
