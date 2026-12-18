@@ -231,6 +231,9 @@ pub(in crate::db) fn apply_bounded(
         round_key,
         &if found.is_some() { 0 } else { round }.to_string(),
     )?;
+    if found.is_some() {
+        open.added();
+    }
     Ok(AcceptedReceipt {
         id,
         time: at,

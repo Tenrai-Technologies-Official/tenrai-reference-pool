@@ -798,16 +798,20 @@ fn apply(
             reason,
             at,
             done,
-        } => accepted::outcome(
-            transaction,
-            id,
-            retry_height,
-            status,
-            reason,
-            at,
-            done,
-            replies,
-        )?,
+        } => {
+            if accepted::outcome(
+                transaction,
+                id,
+                retry_height,
+                status,
+                reason,
+                at,
+                done,
+                replies,
+            )? {
+                open.closed(1);
+            }
+        }
         Op::BlockState {
             id,
             status,
@@ -816,15 +820,19 @@ fn apply(
         } => {
             let done = matches!(status, BlockStatus::Expired | BlockStatus::Rejected)
                 .then(|| int(at.into()));
-            transaction
+            let changed = transaction
                 .prepare_cached(
                     "UPDATE blocks SET status = ?2, reason = COALESCE(?3, reason),
                      done_at = COALESCE(?4, done_at) WHERE id = ?1 AND status < 2",
                 )?
                 .execute(params![id, status.code(), reason, done])?;
+            if changed == 1 && status.code() >= 2 {
+                open.closed(1);
+            }
         }
         Op::BlocksExpired { rows, at, done } => {
             let closed = accepted::expire(transaction, &rows, at)?;
+            open.closed(closed.len() as u64);
             replies.push(answer(done, closed));
         }
         Op::Credit {
@@ -834,6 +842,7 @@ fn apply(
             done,
         } => {
             let credited = credit(transaction, cut, blocks, at)?;
+            open.closed(credited);
             raise_cut_height(transaction, cut)?;
             replies.push(answer(done, credited));
         }

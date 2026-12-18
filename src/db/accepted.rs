@@ -1,6 +1,6 @@
 //! Durably record accepted work before optional statistics updates.
 use crate::{chain::Hash384, config::Mode, pow::template::HEADER_BYTES, stats::WorkerKey};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 mod apply;
@@ -24,13 +24,15 @@ const ACTIVE_KEPT_MILLIS: u64 = 86_400_000;
 /// Minimum interval between participant and source timestamp updates.
 const SEEN_STEP_MILLIS: u64 = 1_000;
 const RECOUNT_EVERY: u64 = 4_096;
+const FULL_RECOUNT_EVERY: u64 = 256;
 
-/// The writer's upper bound on open blocks, recounted periodically and near the cap.
+/// The writer updates this bound as blocks open and close within its transaction.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(in crate::db) struct OpenBound {
     open: Option<u64>,
     since_count: u64,
+    refused: u64,
 }
 
 impl OpenBound {
@@ -38,32 +40,47 @@ impl OpenBound {
         let open = match self.open {
             Some(open)
                 if self.since_count < RECOUNT_EVERY
-                    && open.saturating_add(RECOUNT_EVERY) < MAX_OPEN_BLOCKS as u64 =>
+                    && (open < MAX_OPEN_BLOCKS as u64 || self.refused < FULL_RECOUNT_EVERY) =>
             {
                 open
             }
             _ => {
                 self.since_count = 0;
-                transaction.query_row("SELECT COUNT(*) FROM blocks WHERE status<2", [], |row| {
-                    row.get(0)
-                })?
+                self.refused = 0;
+                let open = transaction.query_row(
+                    "SELECT COUNT(*) FROM blocks WHERE status<2",
+                    [],
+                    |row| row.get(0),
+                )?;
+                self.open = Some(open);
+                open
             }
         };
-        ensure!(
-            open < MAX_OPEN_BLOCKS as u64,
-            "the durable found-block backlog is full"
-        );
-        self.open = Some(open + 1);
-        self.since_count += 1;
+        if open >= MAX_OPEN_BLOCKS as u64 {
+            self.refused += 1;
+            bail!("the durable found-block backlog is full");
+        }
         Ok(())
     }
 
-    /// A block recorded without admission still raises the bound.
+    /// Count a new block after its database writes succeed.
     pub(in crate::db) fn added(&mut self) {
         if let Some(open) = self.open.as_mut() {
             *open += 1;
             self.since_count += 1;
         }
+    }
+
+    pub(in crate::db) fn closed(&mut self, count: u64) {
+        self.open = self.open.and_then(|open| open.checked_sub(count));
+        if self.open.is_some_and(|open| open < MAX_OPEN_BLOCKS as u64) {
+            self.refused = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::db) fn cached_open(&self) -> Option<u64> {
+        self.open
     }
 }
 

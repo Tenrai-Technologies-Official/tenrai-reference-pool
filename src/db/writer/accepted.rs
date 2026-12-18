@@ -239,7 +239,6 @@ pub(super) fn record_block(
     rows: &mut BlockRows,
     open: &mut OpenBound,
 ) -> Result<()> {
-    open.added();
     transaction
         .prepare_cached(
             "INSERT INTO blocks (hash, mode, status, miner_id, worker_id, height, window_end,
@@ -264,6 +263,7 @@ pub(super) fn record_block(
             block.window_shares,
             block.split,
         ])?;
+    open.added();
     let id = transaction.last_insert_rowid();
     if let Some(hash) = Hash384::from_hex(&block.hash) {
         rows.added.push((hash, id));
@@ -328,7 +328,7 @@ pub(super) fn outcome(
     at: u64,
     done: oneshot::Sender<Result<bool, String>>,
     replies: &mut Vec<Reply>,
-) -> Result<()> {
+) -> Result<bool> {
     let done_at =
         matches!(status, BlockStatus::Expired | BlockStatus::Rejected).then(|| int(at.into()));
     let changed = transaction.execute(
@@ -342,11 +342,9 @@ pub(super) fn outcome(
             matches!(status, BlockStatus::Pending | BlockStatus::Expired)
         ],
     )?;
+    let closed = changed == 1 && status.code() >= 2;
     if changed == 1 {
-        if matches!(
-            status,
-            BlockStatus::Expired | BlockStatus::Rejected | BlockStatus::Confirmed
-        ) {
+        if closed {
             transaction.execute("DELETE FROM found_payload WHERE block_id=?1", [id])?;
         } else {
             transaction.execute("UPDATE found_payload SET retry_height=MAX(retry_height,?2),retry_at=?3 WHERE block_id=?1",params![id,i64::try_from(retry_height)?,int(at.saturating_add(5000).into())])?;
@@ -354,7 +352,7 @@ pub(super) fn outcome(
     }
     replies.push(answer(done, changed == 1));
 
-    Ok(())
+    Ok(closed)
 }
 
 /// Every row binds the identity and window it was checked with, and only unprogressed open work.

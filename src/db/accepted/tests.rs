@@ -741,49 +741,91 @@ fn open_blocks(connection: &rusqlite::Connection, from: u64, count: u64, status:
 }
 
 #[test]
-fn the_open_block_bound_counts_rarely_never_undercounts_and_still_refuses_at_the_cap() {
-    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-    connection.execute_batch(db::SCHEMA).unwrap();
-    open_blocks(&connection, 1, 100, 0);
-    let transaction = connection.transaction().unwrap();
+fn the_open_block_bound_counts_again_after_new_records() {
+    let c = memory();
+    open_blocks(&c, 1, 100, 0);
+    let tx = c.unchecked_transaction().unwrap();
     let mut bound = OpenBound::default();
-    bound.admit(&transaction).unwrap();
-    assert_eq!(bound.open, Some(101));
-    // Blocks closed meanwhile only lower the real count; the bound stays above it.
-    transaction
-        .execute("UPDATE blocks SET status=2 WHERE id<=50", [])
+    bound.admit(&tx).unwrap();
+    assert_eq!(bound.cached_open(), Some(100));
+    tx.execute("UPDATE blocks SET status=2 WHERE id<=50", [])
         .unwrap();
-    for _ in 1..RECOUNT_EVERY {
-        bound.admit(&transaction).unwrap();
+    for _ in 0..RECOUNT_EVERY {
+        bound.admit(&tx).unwrap();
+        bound.added();
     }
-    assert_eq!(bound.open, Some(100 + RECOUNT_EVERY));
-    bound.admit(&transaction).unwrap();
-    assert_eq!(
-        bound.open,
-        Some(51),
-        "counted again after the recount interval"
-    );
-    bound.added();
-    assert_eq!(bound.open, Some(52));
-    transaction.commit().unwrap();
+    assert_eq!(bound.cached_open(), Some(100 + RECOUNT_EVERY));
+    bound.admit(&tx).unwrap();
+    assert_eq!(bound.cached_open(), Some(50));
+}
 
-    open_blocks(&connection, 1_000, MAX_OPEN_BLOCKS as u64 - 50, 1);
-    let transaction = connection.transaction().unwrap();
+#[test]
+fn the_open_block_bound_refuses_at_capacity_and_tracks_closures() {
+    let c = memory();
+    let limit = MAX_OPEN_BLOCKS as u64;
+    let tx = c.unchecked_transaction().unwrap();
+    open_blocks(&tx, 1, limit - 1, 0);
     let mut bound = OpenBound::default();
-    let refused = bound.admit(&transaction).unwrap_err();
-    assert!(refused.to_string().contains("backlog is full"), "{refused}");
-    transaction
-        .execute(
-            "UPDATE blocks SET status=3 WHERE id=(SELECT MIN(id) FROM blocks WHERE status=1)",
-            [],
-        )
-        .unwrap();
-    bound.admit(&transaction).unwrap();
-    open_blocks(&transaction, 10_000_000, 1, 0);
+    bound.admit(&tx).unwrap();
+    open_blocks(&tx, limit, 1, 0);
+    bound.added();
+    assert_eq!(bound.cached_open(), Some(limit));
     assert!(
-        bound.admit(&transaction).is_err(),
-        "near the cap each admission counts"
+        bound
+            .admit(&tx)
+            .unwrap_err()
+            .to_string()
+            .contains("backlog is full")
     );
+
+    tx.execute("UPDATE blocks SET status=3 WHERE id=1", [])
+        .unwrap();
+    bound.closed(1);
+    bound.admit(&tx).unwrap();
+    assert_eq!(bound.cached_open(), Some(limit - 1));
+    open_blocks(&tx, limit + 1, 1, 0);
+    bound.added();
+    assert!(bound.admit(&tx).is_err());
+
+    tx.execute("UPDATE blocks SET status=3 WHERE id=2", [])
+        .unwrap();
+    for _ in 1..FULL_RECOUNT_EVERY {
+        assert!(bound.admit(&tx).is_err());
+    }
+    bound.admit(&tx).unwrap();
+    assert_eq!(bound.cached_open(), Some(limit - 1));
+}
+
+#[test]
+fn a_failed_block_receipt_does_not_consume_open_capacity() {
+    let c = memory();
+    c.execute_batch(
+        "CREATE TRIGGER refuse_receipt BEFORE INSERT ON accepted_receipts
+         BEGIN SELECT RAISE(ABORT,'refused receipt'); END;",
+    )
+    .unwrap();
+    let mut bound = OpenBound::default();
+    let tx = c.unchecked_transaction().unwrap();
+    tx.execute_batch("SAVEPOINT accept_one_work").unwrap();
+    let mut work = request(1, Mode::Solo, "miner");
+    found(&mut work);
+    let err = apply_bounded(&tx, work, &mut bound).unwrap_err();
+    assert!(err.to_string().contains("refused receipt"));
+    tx.execute_batch("ROLLBACK TO accept_one_work; RELEASE accept_one_work")
+        .unwrap();
+    assert_eq!(bound.cached_open(), Some(0));
+    tx.execute_batch("DROP TRIGGER refuse_receipt").unwrap();
+
+    let mut work = request(1, Mode::Solo, "miner");
+    found(&mut work);
+    let receipt = apply_bounded(&tx, work, &mut bound).unwrap();
+    assert!(receipt.fresh && receipt.block.is_some());
+    assert_eq!(bound.cached_open(), Some(1));
+
+    let mut duplicate = request(1, Mode::Solo, "miner");
+    found(&mut duplicate);
+    assert!(!apply_bounded(&tx, duplicate, &mut bound).unwrap().fresh);
+    assert_eq!(bound.cached_open(), Some(1));
 }
 
 #[test]

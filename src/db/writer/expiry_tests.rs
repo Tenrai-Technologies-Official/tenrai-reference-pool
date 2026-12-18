@@ -216,3 +216,79 @@ fn a_single_expiry_also_leaves_recorded_progress_open() {
     assert_eq!(second_answer.try_recv().unwrap(), Ok(true));
     assert_eq!(&states(&c)[..2], [(1, 0, true), (2, 3, false)]);
 }
+
+#[test]
+fn the_writer_updates_open_capacity_only_for_committed_closures() {
+    let mut c = memory();
+    let mut bound = OpenBound::default();
+    let tx = c.transaction().unwrap();
+    bound.admit(&tx).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(bound.cached_open(), Some(8));
+
+    let mut write = |c: &mut Connection, ops| {
+        commit_with_gather(
+            c,
+            ops,
+            &BlockIds::default(),
+            Duration::ZERO,
+            &Default::default(),
+            &Default::default(),
+            &mut bound,
+        );
+        bound.cached_open()
+    };
+    let close = |id, status| Op::BlockState {
+        id,
+        status,
+        reason: None,
+        at: 1,
+    };
+    let outcome = |id| Op::BlockOutcome {
+        id,
+        retry_height: 0,
+        status: BlockStatus::Expired,
+        reason: None,
+        at: 1,
+        done: oneshot::channel().0,
+    };
+    let sweep = || Op::BlocksExpired {
+        rows: vec![row(4), row(4)],
+        at: 1,
+        done: oneshot::channel().0,
+    };
+    let pay = || Op::Credit {
+        cut: 120,
+        blocks: vec![BlockCredit {
+            id: 5,
+            reward: 10,
+            fee: 0,
+            credits: Vec::new(),
+        }],
+        at: 1,
+        done: oneshot::channel().0,
+    };
+    assert_eq!(write(&mut c, vec![close(1, BlockStatus::Pending)]), Some(8));
+    for _ in 0..2 {
+        assert_eq!(
+            write(
+                &mut c,
+                vec![outcome(2), close(3, BlockStatus::Rejected), sweep(), pay()],
+            ),
+            Some(4)
+        );
+    }
+
+    c.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF status ON blocks WHEN new.id=7
+         BEGIN SELECT RAISE(ABORT,'refused close'); END;",
+    )
+    .unwrap();
+    assert_eq!(write(&mut c, vec![outcome(6), outcome(7)]), Some(4));
+    let actual: u64 = c
+        .query_row("SELECT COUNT(*) FROM blocks WHERE status<2", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(actual, 4);
+}
