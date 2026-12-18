@@ -514,3 +514,54 @@ async fn a_small_window_gets_one_leased_successor_after_a_win() {
         pool.await.unwrap().unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_batching_miner_leases_no_successor_it_cannot_reach() {
+    let rig = rig().await;
+    {
+        let mut chain = rig.node.chain.lock().unwrap();
+        chain.leased = true;
+        chain.network_difficulty = Some(1 << 40);
+    }
+    let (stop, pool) = start(&rig.config);
+    let mut client = Client::connect(rig.config.listeners[0].address.port()).await;
+    client.login(&format!("{}.rig", address(8))).await;
+    assert_eq!(
+        client.call("mining.enable_standby", json!([4, true])).await["result"],
+        true
+    );
+    tokio::time::timeout(WAIT, async {
+        while !client.job.as_ref().is_some_and(is_leased) {
+            client.read().await;
+        }
+    })
+    .await
+    .expect("the active job carries a transaction");
+    let job = client.job.clone().unwrap();
+    let nonce = client.share_nonce();
+    let id = client
+        .send(
+            "mining.submit",
+            json!(["rig", job["job_id"], hex::encode(nonce)]),
+        )
+        .await;
+    let mut offers = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while offers.len() < 4 {
+            let message = client.read().await;
+            if message["id"] == id {
+                assert_eq!(message["result"], true, "{message}");
+            } else if message["method"] == "mining.standby" {
+                offers.push(message["params"]["job"].clone());
+            }
+        }
+    })
+    .await;
+    assert!(!offers.is_empty(), "the window still gets successors");
+    assert!(
+        offers.iter().all(|job| !is_leased(job)),
+        "a miner that finds a block every few hours leased a successor"
+    );
+    let _ = stop.send(());
+    pool.await.unwrap().unwrap();
+}

@@ -6,6 +6,7 @@ use crate::work::FillerUpdates;
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
+    time::Instant,
 };
 
 mod batch;
@@ -129,7 +130,8 @@ where
                 .as_ref()
                 .is_some_and(|work| work.template.transactions == 0);
         let with_transactions = self.transaction_standby_enabled()
-            && (tail.template.transactions > 0 || probe_transactions);
+            && (tail.template.transactions > 0 || probe_transactions)
+            && self.reaches_successor(tail);
         if let Some(answer) = self.hub.work.request_standby(
             tail,
             self.spent_empty,
@@ -156,6 +158,16 @@ where
             self.standby.arm(&job.work);
             self.request_standby();
         }
+    }
+
+    /// A leased successor pays off only if the miner finds a block before it and one on it
+    /// while the lease runs; otherwise the lease is better spent on another session's job.
+    fn reaches_successor(&self, tail: &Work) -> bool {
+        let position = self.standby.ready.len() + 1;
+        let network = tail.template.network_difficulty();
+        self.pace
+            .expected_blocks(Instant::now(), TEMPLATE_LEASE, network)
+            >= (position + 1) as f64
     }
 
     /// Lease transaction work for native miners. Browser sessions keep empty successors.

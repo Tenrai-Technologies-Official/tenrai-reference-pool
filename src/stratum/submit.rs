@@ -387,6 +387,9 @@ where
         } else {
             self.vardiff.record(submitted_at, weight)
         };
+        if verified.is_ok() {
+            self.pace.record(submitted_at, weight);
+        }
         match &verified {
             Ok(_) if self.hub.admission.bans_enabled() => {
                 self.judge.record(true);

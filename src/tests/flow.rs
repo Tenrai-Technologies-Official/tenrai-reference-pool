@@ -62,6 +62,8 @@ struct Chain {
     subscriptions: usize,
     /// Templates that may carry transactions get one, as while a wallet compounds.
     leased: bool,
+    /// Hashes per block when not the default, e.g. to make the test miner slow.
+    network_difficulty: Option<u128>,
     report_idle_mempool: bool,
     duplicate_next_template: bool,
     next_empty_template: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -266,7 +268,7 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
     let payout = request["payout"].as_str().unwrap();
     let lock = parse_address(payout, Network::Development).unwrap();
     let max_transactions = request["max_transactions"].as_u64().unwrap_or(0);
-    let (height, issue, leased, idle, pause) = {
+    let (height, issue, leased, idle, pause, difficulty) = {
         let mut chain = node.chain.lock().unwrap();
         chain.templates += 1;
         let issue = chain.templates - u64::from(std::mem::take(&mut chain.duplicate_next_template));
@@ -286,7 +288,8 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
             chain.transaction_templates += 1;
             chain.next_transaction_template.take()
         };
-        (chain.height, issue, leased, idle, pause)
+        let difficulty = chain.network_difficulty.unwrap_or(NETWORK_DIFFICULTY);
+        (chain.height, issue, leased, idle, pause, difficulty)
     };
     if let Some((requested, release)) = pause {
         let _ = requested.send(());
@@ -303,7 +306,7 @@ async fn template(State(node): State<FakeNode>, Json(request): Json<Value>) -> J
         "pow_algorithm_id": crate::pow::tenq::ALGORITHM_ID,
         "spec_revision": crate::pow::tenq::SPEC_REVISION,
         "work_ref": Hash384([3; 48]).to_hex(),
-        "target": hex::encode(target_for(NETWORK_DIFFICULTY)),
+        "target": hex::encode(target_for(difficulty)),
         "registration_height": height + 1,
         "registration_window_end": height + 96,
         "parents_root": Hash384([4; 48]).to_hex(),

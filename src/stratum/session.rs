@@ -33,9 +33,11 @@ use tokio::{
 };
 
 mod empty_burst;
+mod pace;
 mod receipts;
 mod standby;
 use empty_burst::{EmptyBurst, wait_for_burst_end};
+use pace::Pace;
 pub(super) use receipts::{Receipt, Recording, ShareReceipt};
 use receipts::{filler_changed, next_receipt};
 use standby::Standby;
@@ -81,6 +83,7 @@ pub(super) struct Session<'a, S> {
     empty_burst: Option<EmptyBurst>,
     pub(super) spent_empty: Option<Hash384>,
     pub(super) vardiff: Vardiff,
+    pub(super) pace: Pace,
     pub(super) shares: TokenBucket,
     requests: TokenBucket,
     pub(super) judge: Judge,
@@ -158,6 +161,7 @@ where
             empty_burst: None,
             spent_empty: None,
             vardiff: Vardiff::new(vardiff.clone(), now),
+            pace: Pace::new(now),
             shares: TokenBucket::per_minute(shares_per_minute, SESSION_SHARE_BURST)
                 .expect("a positive share budget"),
             requests: TokenBucket::per_minute(MESSAGES_PER_MINUTE, MESSAGE_BURST)
